@@ -21,6 +21,7 @@ real iOS reader app before being ported into simdrive.
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import threading
 import time
@@ -208,16 +209,24 @@ def _app_element() -> Any:
     return AXUIElementCreateApplication(pid)
 
 
-def raise_window(device_name: str) -> bool:
+def raise_window(device_name: str, os_version: str | None = None) -> bool:
     """Bring the target device's Simulator window on-screen + frontmost.
 
     Host AX only vends *on-screen* Simulator windows, and with several sims
     booted another may hold the front. Selecting the device from the Simulator
     "Window" menu (which lists every booted device, even headless ones) raises
     it. Best-effort — returns False if the menu item isn't found.
+
+    *os_version* narrows the menu item the same way it narrows the window match:
+    the menu lists one entry per booted device and its title carries the version,
+    so a bare model name can raise the wrong one of a same-model pair.
     """
     if not device_name:
         return False
+    # Without a version, end the needle at the separator so "iPhone 17 Pro"
+    # cannot pick the "iPhone 17 Pro Max" menu item.
+    menu_match = (window_title_needle(device_name, os_version) if os_version
+                  else f"{device_name} – ")
     # Pass device_name as an osascript argument (argv) rather than interpolating
     # it into the script — sim names are user-settable, so interpolation would be
     # an AppleScript-injection vector.
@@ -231,53 +240,136 @@ def raise_window(device_name: str) -> bool:
         "end run"
     )
     try:
-        subprocess.run(
-            ["osascript", "-e", script, device_name],
+        res = subprocess.run(
+            ["osascript", "-e", script, menu_match],
             capture_output=True, text=True, timeout=5,
         )
-        return True
+        return res.returncode == 0
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.debug("raise_window(%r) failed: %s", device_name, exc)
         return False
 
 
-def select_window(device_name: str, auto_raise: bool = True) -> Any:
-    """Return the AXWindow for the simulator whose title matches *device_name*.
+def window_title_needle(device_name: str, os_version: str | None) -> str:
+    """The string a Simulator window/menu title must contain for this device.
+
+    Simulator titles look like ``"<simctl device name> – iOS 26.2"``. Appending
+    the version stops ``"iPhone 17 Pro"`` from matching ``"iPhone 17 Pro Max"``,
+    because the name is then followed by a literal separator rather than by
+    more name.
+    """
+    if not os_version:
+        return device_name
+    return f"{device_name} – iOS {_os_major_minor(os_version)}"
+
+
+def _os_major_minor(os_version: str) -> str:
+    """``"26.2.1"`` -> ``"26.2"``. Simulator titles carry only major.minor."""
+    parts = str(os_version).strip().split(".")
+    return ".".join(parts[:2]) if len(parts) >= 2 else str(os_version).strip()
+
+
+_TITLE_SUFFIX = re.compile(r"^(?:iOS|iPadOS|watchOS|tvOS|visionOS|xrOS) ([0-9][0-9.]*)$")
+
+
+def split_window_title(title: str) -> tuple[str, str | None]:
+    """Split ``"<name> – iOS 26.2"`` into ``("<name>", "26.2")``.
+
+    A title without the version suffix is returned whole with version None.
+    The split is on the LAST separator so a name that itself contains " – "
+    still parses.
+    """
+    title = str(title or "").strip()
+    if " – " in title:
+        name, suffix = title.rsplit(" – ", 1)
+        m = _TITLE_SUFFIX.match(suffix.strip())
+        if m:
+            return name.strip(), _os_major_minor(m.group(1))
+    return title, None
+
+
+def _window_candidates(windows: list, device_name: str,
+                       os_version: str | None) -> list:
+    """Windows whose title names exactly this simulator.
+
+    The simctl device name is the only part of the title that can tell two
+    simulators of the same model and OS apart, so the name segment must equal
+    *device_name* exactly (``"iPhone 17 Pro"`` never matches ``"iPhone 17 Pro
+    Max"`` or ``"iPhone 17 Pro (pool-2)"``). With *os_version*, the title's
+    version must match too.
+    """
+    want_ver = _os_major_minor(os_version) if os_version else None
+    out = []
+    for w in windows:
+        name, ver = split_window_title(str(_attr(w, "AXTitle") or ""))
+        if name != device_name:
+            continue
+        if want_ver is not None and ver is not None and ver != want_ver:
+            continue
+        out.append(w)
+    return out
+
+
+def select_window(device_name: str, auto_raise: bool = True,
+                 os_version: str | None = None) -> Any:
+    """Return the AXWindow for the simulator identified by name + OS version.
 
     The Simulator process hosts one AXWindow per on-screen device; the title is
     e.g. ``"iPhone 16 Pro (pool-3) – iOS 26.0"``. Scoping element/action lookups
-    to this window keeps a multi-sim fleet from cross-targeting. When
-    *auto_raise* and the window isn't already visible, the target is raised via
-    the Simulator Window menu first.
+    to this window is the ONLY thing binding an AX call to a device, so this
+    function resolves exactly one window or raises. When *auto_raise* and the
+    window isn't already visible, the target is raised via the Simulator Window
+    menu first.
+
+    Matching is on the exact simctl device name, plus the OS version when
+    given. Pool simulators must therefore have unique names (for example
+    ``xcrun simctl rename <udid> "iPhone 17 Pro (pool-2)"``): two booted sims
+    with the same name and OS produce identical window titles, and this raises
+    rather than picking by AXWindows order. Measured 2026-10-05: a session on
+    iPhone 17 Pro / iOS 26.2 resolved to the iOS 26.1 window of the same model
+    and drove another agent's simulator.
 
     Raises AXError (actionable) when no window matches even after raising —
-    typically a sim that isn't actually booted.
+    typically a sim that isn't actually booted — or when the request matches
+    more than one window. There is deliberately no "only one window on screen"
+    fallback: that returned the wrong device whenever the one on screen was not
+    the one asked for.
     """
     _require_trusted()
 
-    def _match() -> Any:
+    def _candidates() -> list:
         app = _app_element()
-        windows = _attr(app, "AXWindows") or []
-        if device_name:
-            for w in windows:
-                if device_name in str(_attr(w, "AXTitle") or ""):
-                    return w
-        return windows[0] if len(windows) == 1 else None
+        windows = list(_attr(app, "AXWindows") or [])
+        if not device_name:
+            return windows
+        return _window_candidates(windows, device_name, os_version)
 
-    found = _match()
-    if found is not None:
-        return found
-    if auto_raise and raise_window(device_name):
+    found = _candidates()
+    if len(found) == 1:
+        return found[0]
+    if not found and auto_raise and raise_window(device_name, os_version):
         time.sleep(1.0)
-        found = _match()
-        if found is not None:
-            return found
+        found = _candidates()
+        if len(found) == 1:
+            return found[0]
 
     app = _app_element()
     titles = [str(_attr(w, "AXTitle") or "") for w in (_attr(app, "AXWindows") or [])]
+    if len(found) > 1:
+        matched = [str(_attr(w, "AXTitle") or "") for w in found]
+        raise AXError(
+            f"Ambiguous Simulator window for device {device_name!r}"
+            + (f" / iOS {os_version}" if os_version else " (no os_version given)")
+            + f": {matched}. Host AX can only bind a call to a device through the "
+            "window title, so picking one here would drive an arbitrary "
+            "simulator. Simulators that are booted together must have unique "
+            "names (xcrun simctl rename <udid> '<model> (pool-N)'); also pass "
+            "os_version (a session has it as device.os_version)."
+        )
     raise AXError(
-        f"No on-screen Simulator window for device {device_name!r} "
-        f"(visible windows: {titles or 'none'}). Host AX only sees on-screen "
+        f"No on-screen Simulator window for device {device_name!r}"
+        + (f" / iOS {os_version}" if os_version else "")
+        + f" (visible windows: {titles or 'none'}). Host AX only sees on-screen "
         "windows; ensure the target sim is booted and shown in the Simulator "
         "'Window' menu."
     )
@@ -548,6 +640,7 @@ def observe_pixel_elements(
     *,
     auto_raise: bool = False,
     reactivate_retries: int = 1,
+    os_version: str | None = None,
 ) -> dict:
     """AX-primary perception entry point used by ``observe.py``.
 
@@ -574,7 +667,8 @@ def observe_pixel_elements(
 
     for attempt in range(reactivate_retries + 1):
         try:
-            window = select_window(device_name, auto_raise=auto_raise)
+            window = select_window(device_name, auto_raise=auto_raise,
+                                   os_version=os_version)
             group = _resolve_content_group(window) or window
             elements = walk_interactive_elements(group)
             if elements:
@@ -602,7 +696,7 @@ def observe_pixel_elements(
 
         if attempt < reactivate_retries:
             reactivated = True
-            raise_window(device_name)
+            raise_window(device_name, os_version)
             time.sleep(0.5)
 
     raise last_exc or AXError(f"AX perception failed for {device_name!r}")
@@ -683,6 +777,7 @@ def perform_action(
     *,
     identifier: str | None = None,
     label: str | None = None,
+    os_version: str | None = None,
 ) -> dict[str, Any]:
     """Perform the custom action *name* on the target simulator's window.
 
@@ -699,7 +794,7 @@ def perform_action(
     """
     from ApplicationServices import AXUIElementPerformAction  # type: ignore[import]
 
-    window = select_window(device_name)
+    window = select_window(device_name, os_version=os_version)
 
     search_root = window
     if identifier:
@@ -778,6 +873,7 @@ def set_text(
     *,
     identifier: str | None = None,
     label: str | None = None,
+    os_version: str | None = None,
 ) -> dict[str, Any]:
     """Set a text field's value directly via host AX (`AXValue`).
 
@@ -802,7 +898,7 @@ def set_text(
     """
     from ApplicationServices import AXUIElementSetAttributeValue  # type: ignore[import]
 
-    window = select_window(device_name)
+    window = select_window(device_name, os_version=os_version)
     if identifier:
         field = _find_by(window, "AXIdentifier", identifier)
     elif label:

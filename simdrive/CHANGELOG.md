@@ -15,6 +15,19 @@
 
 ## [Unreleased]
 
+### Fixed: accessibility reads the right simulator when several are booted
+
+- Host accessibility now binds to a simulator by its exact device name and OS
+  version. Two booted simulators of the same model and OS work side by side
+  when their names differ; pool simulators must have unique names (see
+  README, "Several simulators on one Mac").
+- When two booted simulators share a name and OS, accessibility calls refuse
+  with an ambiguity error instead of reading or acting on whichever window
+  came first, and `observe` falls back to OCR.
+- `observe` keeps accessibility marks when other sessions drive differently
+  named simulators. Before, any second simulator session switched every
+  session to OCR.
+
 ### Fixed: taps and typing work with Xcode 27
 
 - Xcode 27 moved SimulatorKit into `Contents/SharedFrameworks`. The bundled

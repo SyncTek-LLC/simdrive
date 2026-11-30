@@ -91,7 +91,7 @@ def test_window_has_any_custom_action_false_when_only_builtins(monkeypatch):
 def test_perform_action_adds_wkwebview_hint_when_zero_actions(monkeypatch):
     """Zero custom actions window-wide => error carries the WKWebView hint."""
     window = _FakeEl(actions=["AXPress"], children=[_FakeEl(actions=["AXShowMenu"])])
-    monkeypatch.setattr(ax, "select_window", lambda dev: window)
+    monkeypatch.setattr(ax, "select_window", lambda dev, **kw: window)
     monkeypatch.setattr(ax, "_action_names", lambda e: e.actions)
     monkeypatch.setattr(ax, "_children", lambda e: e.children)
     # AXUIElementPerformAction is imported lazily; provide a stub module so the
@@ -118,7 +118,7 @@ def test_perform_action_no_hint_when_other_actions_exist(monkeypatch):
     """
     other = _FakeEl(actions=["Name:Read summary\nTarget:0x0\nSelector:(null)"])
     window = _FakeEl(children=[other])
-    monkeypatch.setattr(ax, "select_window", lambda dev: window)
+    monkeypatch.setattr(ax, "select_window", lambda dev, **kw: window)
     monkeypatch.setattr(ax, "_action_names", lambda e: e.actions)
     monkeypatch.setattr(ax, "_children", lambda e: e.children)
     monkeypatch.setitem(
@@ -303,7 +303,7 @@ def test_set_text_finds_field_via_content_group_probe(monkeypatch):
     content_group = _Node(role="AXGroup", children=[field])
 
     _wire_fakes(monkeypatch)
-    monkeypatch.setattr(ax, "select_window", lambda dev: window)
+    monkeypatch.setattr(ax, "select_window", lambda dev, **kw: window)
     monkeypatch.setattr(ax, "_resolve_content_group", lambda w: content_group)
 
     set_calls = {}
@@ -332,7 +332,7 @@ def test_set_text_still_not_found_without_content_group(monkeypatch):
         _Node(role="AXGroup", subrole="iOSContentGroup", children=[]),
     ])
     _wire_fakes(monkeypatch)
-    monkeypatch.setattr(ax, "select_window", lambda dev: window)
+    monkeypatch.setattr(ax, "select_window", lambda dev, **kw: window)
     monkeypatch.setattr(ax, "_resolve_content_group", lambda w: None)
     monkeypatch.setitem(
         __import__("sys").modules,
@@ -360,7 +360,7 @@ def test_perform_action_finds_carrier_via_content_group_probe(monkeypatch):
     content_group = _Node(role="AXGroup", children=[carrier])
 
     _wire_fakes(monkeypatch)
-    monkeypatch.setattr(ax, "select_window", lambda dev: window)
+    monkeypatch.setattr(ax, "select_window", lambda dev, **kw: window)
     monkeypatch.setattr(ax, "_resolve_content_group", lambda w: content_group)
 
     performed = {}

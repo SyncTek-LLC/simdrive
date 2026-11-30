@@ -178,3 +178,116 @@ def test_tool_observe_defaults_to_ax_when_allow_ax_omitted(tmp_path):
         server.tool_observe({"session_id": s.session_id})
 
     assert captured["allow_ax"] is True
+
+
+# ── os_version must reach select_window from every AX entry point ─────────────
+#
+# Host AX binds a call to a device only through the window title, and two booted
+# sims of the same model have titles differing only in the iOS version. If any
+# layer drops `os_version`, `select_window` is back to choosing by AXWindows
+# order (measured 2026-10-05: a session on iPhone 17 Pro / iOS 26.2 read and
+# drove the iOS 26.1 device). The stubs in test_ax_module/test_ax_perception
+# accept **kwargs, so they cannot catch a dropped forward — these can.
+
+
+def test_tool_observe_threads_the_sessions_os_version(tmp_path):
+    """`device_name` alone does not identify a device when two sims share a model."""
+    pngfile = _png(tmp_path / "src-osver.png")
+    s = _sim_session(tmp_path, "ax-routing-osver")
+    captured = {}
+
+    def fake_observe(udid, out_dir, **kwargs):
+        captured.update(kwargs)
+        return _fake_observation(pngfile)
+
+    with patch("simdrive.observe.observe", side_effect=fake_observe):
+        server.tool_observe({"session_id": s.session_id})
+
+    assert captured["os_version"] == "26.3"
+
+
+def test_tool_perform_accessibility_action_threads_os_version(tmp_path):
+    """perform_action drives the window it resolves, so a dropped os_version here
+    is a tap on another agent's simulator, not merely a bad read."""
+    s = _sim_session(tmp_path, "ax-routing-osver-action")
+    captured = {}
+
+    def fake_perform(device_name, name, **kwargs):
+        captured.update({"device_name": device_name, **kwargs})
+        return {"ok": True, "action": name}
+
+    with patch("simdrive.ax.perform_action", side_effect=fake_perform), \
+         patch("simdrive.ax.start_announcement_observer"):
+        server.tool_perform_accessibility_action(
+            {"session_id": s.session_id, "name": "Where am I?"})
+
+    assert captured["os_version"] == "26.3"
+    assert captured["device_name"] == "iPhone 17 Pro Max"
+
+
+def test_tool_set_text_threads_os_version(tmp_path):
+    """set_text writes AXValue into whichever window was resolved — the same
+    cross-device hazard, with a credential-shaped payload."""
+    s = _sim_session(tmp_path, "ax-routing-osver-settext")
+    captured = {}
+
+    def fake_set_text(device_name, text, **kwargs):
+        captured.update({"device_name": device_name, "text": text, **kwargs})
+        return {"ok": True, "value": text}
+
+    with patch("simdrive.ax.set_text", side_effect=fake_set_text):
+        server.tool_set_text({"session_id": s.session_id, "text": "12345"})
+
+    assert captured["os_version"] == "26.3"
+
+
+def test_observe_forwards_os_version_into_the_ax_snapshot(tmp_path):
+    """The middle layer: observe() takes os_version and must hand it to
+    observe_pixel_elements, which is what actually calls select_window."""
+    from simdrive import observe as observe_mod
+
+    captured = {}
+
+    def fake_pixels(device_name, w, h, **kwargs):
+        captured.update({"device_name": device_name, **kwargs})
+        return {"elements": [], "resolution_method": "ax", "reactivated": False}
+
+    def fake_screenshot(udid, dest_path):
+        # observe() picks the destination and then reads it back, so the stub has
+        # to actually produce the file rather than return some other path.
+        return _png(Path(dest_path))
+
+    with patch("simdrive.sim.screenshot", side_effect=fake_screenshot), \
+         patch("simdrive.ax.is_available", return_value=True), \
+         patch("simdrive.ax.observe_pixel_elements", side_effect=fake_pixels):
+        observe_mod.observe(
+            "UDID-X", tmp_path / "obs", target="simulator",
+            device_name="iPhone 17 Pro", os_version="26.2", allow_ax=True)
+
+    assert captured.get("os_version") == "26.2"
+
+
+def test_ax_routing_allowed_for_two_sim_sessions_with_unique_names(tmp_path):
+    """Window matching is on the exact simctl name, so differently named pool
+    sims can both use AX. Disabling AX for every multi-sim host threw away the
+    routing that the unique-name contract makes safe."""
+    s1 = _sim_session(tmp_path, "ax-routing-uniq-1", device_name="iPhone 17 Pro (pool-1)")
+    _sim_session(tmp_path, "ax-routing-uniq-2", device_name="iPhone 17 Pro (pool-2)")
+    assert server._ax_routing_allowed(s1) is True
+
+
+def test_ax_routing_allowed_for_same_name_on_a_different_os(tmp_path):
+    s1 = _sim_session(tmp_path, "ax-routing-os-1", device_name="iPhone 17 Pro")
+    s2 = _sim_session(tmp_path, "ax-routing-os-2", device_name="iPhone 17 Pro")
+    s2.device = Device(udid=s2.device.udid, name="iPhone 17 Pro", os_version="26.1",
+                       state="Booted")
+    assert server._ax_routing_allowed(s1) is True
+
+
+def test_replay_routing_uses_the_same_rule(tmp_path):
+    from simdrive import recorder
+    s1 = _sim_session(tmp_path, "ax-routing-replay-1", device_name="A")
+    _sim_session(tmp_path, "ax-routing-replay-2", device_name="B")
+    assert recorder._ax_routing_allowed_for_replay(s1) is True
+    _sim_session(tmp_path, "ax-routing-replay-3", device_name="A")
+    assert recorder._ax_routing_allowed_for_replay(s1) is False

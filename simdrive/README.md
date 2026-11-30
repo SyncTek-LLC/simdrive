@@ -112,6 +112,21 @@ session_end(session_id="...")              # clean up
 
 Canonical machine-readable list: `simdrive/src/simdrive/server.py::_TOOLS`.
 
+## Several simulators on one Mac
+
+Host accessibility (AX) reaches a simulator only through its Simulator window,
+whose title is `<simctl device name> – iOS <major.minor>`. simdrive matches that
+title on the exact device name and OS version, so:
+
+- **Pool simulators must have unique names.** Two booted simulators of the
+  same model and OS are told apart only by name. Rename duplicates, for example
+  `xcrun simctl rename <udid> "iPhone 17 Pro (pool-2)"`.
+- A rename shows in the window title only after the simulator restarts
+  (shut it down and start it again).
+- If two booted simulators still share a name and OS, AX calls refuse with an
+  ambiguity error and `observe` falls back to OCR instead of reading the wrong
+  window.
+
 ## Real-device support
 
 Drive a paired iPhone or iPad in addition to the simulator:

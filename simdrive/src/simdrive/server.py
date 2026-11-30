@@ -885,29 +885,21 @@ def tool_session_status(arguments: dict) -> dict:
 
 
 def _ax_routing_allowed(s) -> bool:
-    """INIT-2026-641 Wave 2 — explicit single-sim/GUI guard for host AX.
+    """Whether host AX may be used for session *s*.
 
-    Host AX vends whatever Simulator window is currently on-screen; it has no
-    notion of "this call is scoped to session X" beyond the device-name title
-    match `ax.select_window` does. With more than one simulator session
-    active concurrently, a host-AX call from one session's `observe` risks
-    resolving another session's on-screen window (or fighting over which
-    window is frontmost) — a correctness hazard a single-sim deployment never
-    hits. This is computed from the actual live session count, not a global
-    config flag a caller could get wrong or forget to set: the routing
-    decision IS the state of `session.all_sessions()` at call time.
+    Host AX binds a call to a device only through the Simulator window title,
+    and `ax.select_window` matches that title on the exact simctl device name
+    (plus OS version). Another live simulator session on a device with the
+    SAME name and OS would make the title ambiguous, so AX is skipped for that
+    case and observe uses OCR. Differently named simulators can share the
+    host safely, which is why pool simulators must have unique names.
 
-    Returns False (AX must not be attempted) when more than one
-    "simulator"-target session is currently active. True otherwise — this
-    function does not (and cannot) detect a headless `simctl boot` device;
-    that case is caught downstream by `ax.is_available()` returning False
-    (no on-screen Simulator.app process to vend a window from), which
-    `observe.observe()` treats as a normal, visible OCR fallback.
+    Computed from live session state at call time, not from a flag. A
+    headless `simctl boot` device is not detected here; `ax.is_available()`
+    catches it downstream and `observe.observe()` falls back to OCR.
     """
-    concurrent_sim_sessions = sum(
-        1 for other in session.all_sessions() if other.target == "simulator"
-    )
-    return concurrent_sim_sessions <= 1
+    from . import ax_routing
+    return ax_routing.allowed(s, session.all_sessions())
 
 
 def tool_observe(arguments: dict) -> dict:
@@ -1045,6 +1037,7 @@ def tool_observe(arguments: dict) -> dict:
         mark_limit=arguments.get("mark_limit"),
         capture_observability=bool(arguments.get("capture_observability", False)),
         device_name=s.device.name,
+        os_version=s.device.os_version,
         # The caller may narrow to OCR, never widen: `_ax_routing_allowed` is
         # a correctness constraint (AX reads whichever Simulator window is
         # frontmost), so a caller-supplied True cannot override it.
@@ -2728,6 +2721,7 @@ def tool_perform_accessibility_action(arguments: dict) -> dict:
             name,
             identifier=arguments.get("identifier"),
             label=arguments.get("label"),
+            os_version=s.device.os_version,
         )
     except ax.AXError as exc:
         raise errors.invalid_argument("name", name, str(exc)) from exc
@@ -2757,6 +2751,7 @@ def tool_set_text(arguments: dict) -> dict:
             str(text),
             identifier=arguments.get("identifier"),
             label=arguments.get("label"),
+            os_version=s.device.os_version,
         )
     except ax.AXError as exc:
         raise errors.invalid_argument("session_id", arguments["session_id"], str(exc)) from exc

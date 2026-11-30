@@ -2440,6 +2440,7 @@ def _observe_for_replay(session: Session) -> dict:
         session.device.udid, session.workdir / "replay",
         target=session.target,
         device_name=session.device.name,
+        os_version=session.device.os_version,
         allow_ax=_ax_routing_allowed_for_replay(session),
     )
     return {
@@ -2453,17 +2454,10 @@ def _observe_for_replay(session: Session) -> dict:
 
 
 def _ax_routing_allowed_for_replay(s: Session) -> bool:
-    """Replay's own copy of server.py's `_ax_routing_allowed` single-sim
-    guard (INIT-2026-641 Wave 2) — duplicated rather than imported to avoid a
-    recorder<->server import cycle (server.py already imports recorder).
-    Same logic, same reasoning: more than one concurrent "simulator"-target
-    session makes a host-AX call from any one of them a cross-targeting
-    hazard, so AX is skipped (not attempted-and-caught) in that case.
-    """
-    concurrent_sim_sessions = sum(
-        1 for other in _session_mod.all_sessions() if other.target == "simulator"
-    )
-    return concurrent_sim_sessions <= 1
+    """Replay's entry to the same AX routing rule server.py uses
+    (`ax_routing.allowed`); see `server._ax_routing_allowed`."""
+    from . import ax_routing
+    return ax_routing.allowed(s, _session_mod.all_sessions())
 
 
 def _mark_center_compat(m) -> tuple[int, int]:

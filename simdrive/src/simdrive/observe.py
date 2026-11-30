@@ -198,6 +198,7 @@ def observe(
     mark_limit: int | None = None,
     capture_observability: bool = False,
     device_name: str | None = None,
+    os_version: str | None = None,
     allow_ax: bool = True,
 ) -> Observation:
     """Capture a screenshot + measure it; optionally annotate with SoM marks; optionally tail logs.
@@ -285,7 +286,8 @@ def observe(
             degraded_reason = "ax_unavailable"
         else:
             try:
-                ax_result = ax.observe_pixel_elements(device_name, w, h)
+                ax_result = ax.observe_pixel_elements(
+                    device_name, w, h, os_version=os_version)
                 ocr_only_count = len(marks)
                 marks = som.merge_ax_and_ocr(
                     marks, ax_result["elements"], screen_size=(w, h),
