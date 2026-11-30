@@ -25,7 +25,7 @@ permissions:
 jobs:
   build-and-test:
     name: Build native + run unit tests + coverage gate
-    runs-on: macos-14  # arm64 runner; supports universal2 cross-compile
+    runs-on: macos-15  # arm64 runner; supports universal2 cross-compile
     defaults:
       run:
         working-directory: simdrive
