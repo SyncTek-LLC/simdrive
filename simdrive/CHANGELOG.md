@@ -15,6 +15,13 @@
 
 ## [Unreleased]
 
+## [1.0.0b15] — 2026-11-30
+
+Upgrade note: pool simulators must have unique names, and only one simdrive
+process can hold a simulator at a time (`udid_leased`). Secret redaction is on
+by default; recordings with typed secrets need `SIMDRIVE_REPLAY_SECRET_<KEY>`
+at replay. New tool: `relaunch` (42 tools).
+
 ### Added: one simdrive session per simulator across processes
 
 - `session_start` takes a lease file `~/.simdrive/locks/<UDID>.lock` (pid, pid

@@ -61,15 +61,17 @@ record_stop(session_id="...", name="signin-smoke")  # save replay
 session_end(session_id="...")              # clean up
 ```
 
-## MCP Tool Registry (36 tools — canonical)
+## MCP Tool Registry (42 tools — canonical)
 
 The exhaustive machine-readable list lives in
 `simdrive/src/simdrive/server.py::_TOOLS`. The categorized human-readable
-surface lives in `docs/MCP_TOOL_SURFACE.md`. The 36 tools exposed by the MCP
+surface lives in `docs/MCP_TOOL_SURFACE.md`. The 42 tools exposed by the MCP
 server are:
 
 - `session_start` — Start a SimDrive session on a booted iOS Simulator (or
   opted-in physical device).
+- `relaunch` — Terminate and relaunch the session's app, optionally with new
+  launch arguments, environment or a defaults seed.
 - `session_end` — Stop the runner and clean up the session.
 - `session_status` — Report active sessions, modes, and version.
 - `observe` — Capture an annotated screenshot + element list (vision-first
@@ -113,6 +115,11 @@ server are:
 - `get_announcements` — Read recent VoiceOver announcements.
 - `set_text` — Set text on fields HID input can't reach (e.g.
   `UIAlertController`).
+- `app_defaults` — Read the app's NSUserDefaults from its container plist.
+- `set_app_defaults` — Write app NSUserDefaults and verify them on disk.
+- `capture_motion` — Measure on-screen motion over a time window.
+- `detect_flicker` — Decide whether a region is oscillating.
+- `liveness_probe` — Check whether the UI still responds to a touch.
 
 ## Use via CLI
 

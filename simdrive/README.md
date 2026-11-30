@@ -85,7 +85,7 @@ Restart the client. Your agent now has 36 SimDrive tools available.
 ## Minimum-viable session
 
 ```python
-session_start(bundle_id="com.example.app")
+session_start(bundle_id="com.example.app")   # also: launch_args=[...], env={...}, seed={...}
 observe()                                  # see initial screen
 tap(label="Sign In")                       # tap a labelled control
 observe()                                  # verify state
@@ -93,11 +93,11 @@ record_stop(session_id="...", name="signin-smoke")   # save replay
 session_end(session_id="...")              # clean up
 ```
 
-## Tool surface (36 MCP tools)
+## Tool surface (42 MCP tools)
 
 | Group | Tools |
 |-------|-------|
-| Lifecycle (3) | `session_start`, `session_end`, `session_status` |
+| Lifecycle (4) | `session_start`, `relaunch`, `session_end`, `session_status` |
 | Observe (1) | `observe` |
 | Act (6) | `tap`, `swipe`, `type_text`, `press_key`, `clear_field`, `tap_and_wait_keyboard` |
 | Record/Replay (5) | `record_start`, `record_stop`, `replay`, `list_replays`, `validate_replay` |
@@ -109,6 +109,8 @@ session_end(session_id="...")              # clean up
 | Journeys (1) | `load_journey` |
 | Version (1) | `version` |
 | Accessibility (3) | `perform_accessibility_action`, `get_announcements`, `set_text` |
+| App state (2) | `app_defaults`, `set_app_defaults` |
+| Motion (3) | `capture_motion`, `detect_flicker`, `liveness_probe` |
 
 Canonical machine-readable list: `simdrive/src/simdrive/server.py::_TOOLS`.
 
@@ -155,6 +157,10 @@ WDA bootstrap on iOS 26.x has some rough edges; the simulator
 | --- | --- |
 | `SIMDRIVE_ALLOW_PHYSICAL_DEVICE=1` | Allow driving a paired physical iPhone/iPad (see above). |
 | `SIMDRIVE_NO_AUTO_RESTART=1` | Suppress the version-drift auto-restart. When the running server is older than the wheel on disk (after `pip install -U simdrive`), simdrive normally re-execs itself to pick up the new code. **Set this for MCP-driver sessions** (Claude Code, etc.): an auto-restart re-execs the process and desyncs the MCP stdio transport, after which every tool call fails `MCP error -32602: Invalid request parameters` until you reconnect (`/mcp`). When simdrive detects it is serving as an MCP stdio server it now suppresses the auto-restart automatically and tells you to reconnect; this env var makes that the default everywhere (incl. embedded/CLI contexts). Truthy values: `1`, `true`, `yes`, `on`. |
+| `SIMDRIVE_DISABLE_REDACTION=1` | Turn off secret redaction (secure-field masking in screenshots, `<REDACTED:length=N>` for typed secrets). Prints `WARN redaction=DISABLED`. For fixture tests only. |
+| `SIMDRIVE_REPLAY_SECRET_<KEY>` | Value replay types for a recorded `<REDACTED:length=N>` step whose `secret_key` is `<KEY>` (default `DEFAULT`). Replay fails when it is missing. |
+| `SIMDRIVE_LOCK_DIR` | Folder for UDID leases (default `~/.simdrive/locks`). |
+| `SIMDRIVE_HARNESS_LOCK_DIR` | Harness pool lock folder to honour (default `~/.local/share/harness/sim-locks`, or `SIM_ALLOCATOR_LOCK_DIR`). |
 
 ## Known limitations
 
