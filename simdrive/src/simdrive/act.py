@@ -170,6 +170,28 @@ def type_text(text: str, udid: Optional[str] = None) -> None:
     _run_cliclick(["t:" + text])
 
 
+_PASTE_COMMIT_SEC = 0.3  # HID Cmd-V -> the app has read the pasteboard
+
+
+def paste_text(text: str, udid: str) -> None:
+    """Type *text* by pasteboard + Cmd-V, then clear the pasteboard.
+
+    Used for secure fields: a paste lands as one edit, so there is no per-key
+    AutoFill work to drop keystrokes and no last-character echo on screen.
+    The pasteboard is cleared even when the paste fails, so the value does not
+    stay on the simulator (or, with pasteboard sync on, the Mac).
+    """
+    if not text:
+        return
+    try:
+        sim.set_pasteboard(udid, text)
+        time.sleep(_PASTEBOARD_SETTLE_SEC)
+        _hid_paste(udid)
+        time.sleep(_PASTE_COMMIT_SEC)
+    finally:
+        sim.clear_pasteboard(udid)
+
+
 def _hid_paste(udid: str) -> None:
     """Cmd-V via the HID helper — works in background mode."""
     hid_inject.chord(udid, "cmd", "v")

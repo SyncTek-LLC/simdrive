@@ -202,6 +202,20 @@ def set_pasteboard(udid: str, text: str) -> None:
         raise SimError(f"simctl pbcopy failed: {res.stderr.strip()}")
 
 
+def get_pasteboard(udid: str) -> str:
+    """Read the simulator's pasteboard as UTF-8 text."""
+    res = subprocess.run(["xcrun", "simctl", "pbpaste", udid],
+                         capture_output=True, text=True, timeout=5.0)
+    if res.returncode != 0:
+        raise SimError(f"simctl pbpaste failed: {res.stderr.strip()}")
+    return res.stdout
+
+
+def clear_pasteboard(udid: str) -> None:
+    """Replace the simulator's pasteboard contents with an empty string."""
+    set_pasteboard(udid, "")
+
+
 # ── log capture ─────────────────────────────────────────────────────────────
 #
 # `log show` reports only default-level records unless told otherwise: `.info`

@@ -75,7 +75,7 @@ from typing import Optional
 
 from . import (
     __version__, act, ax, diagnostics, errors, motion, observe, perf, prefs,
-    recorder, robustness, session, session_record, sim, som,
+    recorder, redact, robustness, session, session_record, sim, som,
 )
 from .cloud.middleware.quotas import check_local_quota
 from .license.gate import gate as _entitlement_gate
@@ -1412,7 +1412,6 @@ def _refuse_reveal_tap(s, arguments: dict, x: int, y: int, matched_mark) -> None
     """
     if bool(arguments.get("allow_reveal", False)):
         return
-    from . import redact
     target = matched_mark if matched_mark is not None else redact.mark_at(s.last_marks, x, y)
     reason = redact.reveal_guard(target, s.last_marks or [])
     if reason:
@@ -1426,7 +1425,6 @@ def _refuse_reveal_tap(s, arguments: dict, x: int, y: int, matched_mark) -> None
 
 def _typed_text_for_record(s, arguments: dict, text: str, focus: dict) -> tuple[str, dict]:
     """(text to store in actions.jsonl / recordings, redaction info)."""
-    from . import redact
     do, reason = redact.should_redact_text(bool(arguments.get("secret", False)), focus)
     if not do:
         return text, {"redacted": False}
@@ -1435,6 +1433,28 @@ def _typed_text_for_record(s, arguments: dict, text: str, focus: dict) -> tuple[
         "redacted": True, "reason": reason,
         "secret_key": arguments.get("secret_key") or field.get("identifier"),
     }
+
+
+def _check_landed_length(s, focus: dict, before_len: int, typed: int) -> dict:
+    """Read the focused field's length back through AX after typing.
+
+    ``verified`` is None when AX cannot answer (unclassified field) and False
+    when the count stays off after a short settle.
+    """
+    if focus.get("state") not in ("secure", "plain"):
+        return {"verified": None, "reason": "field not classified"}
+    expected = before_len + typed
+    landed = None
+    for attempt in range(4):
+        try:
+            f = ax.focused_text_field(s.device.name, os_version=s.device.os_version)
+        except ax.AXError as exc:
+            return {"verified": None, "reason": str(exc), "expected": expected}
+        landed = (f or {}).get("value_length") or 0
+        if landed == expected:
+            break
+        time.sleep(0.25)
+    return {"verified": landed == expected, "expected": expected, "landed": landed}
 
 
 def tool_tap(arguments: dict) -> dict:
@@ -1867,13 +1887,29 @@ def tool_type_text(arguments: dict) -> dict:
     except Exception as exc:
         _log.debug("type_text.pre_observe_failed", extra={"error": str(exc)})
         pre_path = s.last_screenshot_path
-    from . import redact
     focus = redact.classify_focus(s.device.udid, s.device.name, s.device.os_version,
                                   allow_ax=_ax_routing_allowed(s))
+    if focus["state"] == "none" and bool(arguments.get("require_focus", True)):
+        # AX positively reports no focused text input: keystrokes would go
+        # nowhere, and dispatch_succeeded=true would hide that.
+        raise errors.SimdriveError(
+            code="no_keyboard_focus",
+            message=("No text field has keyboard focus, so nothing was typed. Tap the "
+                     "field first (tap_first or tap_and_wait_keyboard). Pass "
+                     "require_focus=false if the input is not an accessible text field."),
+            details={"tap_first": tap_target},
+        )
     rec_text, redaction = _typed_text_for_record(s, arguments, text, focus)
-    act.type_text(text, udid=s.device.udid)
-    dispatch_succeeded = True  # type_text only reaches here if act.type_text didn't raise
-    backend_used = act._backend()  # capture which backend actually dispatched
+    before_len = ((focus.get("field") or {}).get("value_length") or 0)
+    use_paste = focus["state"] == "secure" or bool(arguments.get("secret", False))
+    if use_paste:
+        act.paste_text(text, udid=s.device.udid)
+        backend_used = "paste"
+    else:
+        act.type_text(text, udid=s.device.udid)
+        backend_used = act._backend()  # capture which backend actually dispatched
+    dispatch_succeeded = True  # only reached if the dispatch above didn't raise
+    length_check = _check_landed_length(s, focus, before_len, len(text))
     s.last_action_at = _now()
     step_id = None
     if pre_path:
@@ -1946,7 +1982,16 @@ def tool_type_text(arguments: dict) -> dict:
         "focused_field": focused_field,
         "redacted": redaction["redacted"],
         "focus": focus.get("state"),
+        "length_check": length_check,
     }
+    if length_check.get("verified") is False and focus["state"] == "secure":
+        # A secure field has no autocorrect, so a short count means dropped input.
+        response["ok"] = False
+        response["error"] = {
+            "code": "typed_length_mismatch",
+            "message": (f"Expected {length_check['expected']} characters in the secure "
+                        f"field, AX reports {length_check['landed']}."),
+        }
     # b4 — disambiguate the false-negative case b3 dogfood surfaced
     # (F-B3-011). When dispatch_succeeded but the post-type observe failed to
     # find keyboard chrome, the keyboard most likely auto-collapsed on commit
@@ -2869,7 +2914,6 @@ def tool_set_text(arguments: dict) -> dict:
     except ax.AXError as exc:
         raise errors.invalid_argument("session_id", arguments["session_id"], str(exc)) from exc
     s.last_action_at = _now()
-    from . import redact
     focus = {"state": "secure" if result.get("secure") else "plain"}
     rec_text, redaction = _typed_text_for_record(s, arguments, str(text), focus)
     if redaction["redacted"] and "value" in result:
@@ -3461,12 +3505,17 @@ _TOOLS: list[dict] = [
             "observation keyboard_visible is derived from. Pass verify_change=false to "
             "skip it. Secret redaction is on by default: when the focused field is "
             "secure, cannot be classified, or secret=true, the value is stored as "
-            "<REDACTED:length=N> and the response says redacted=true."
+            "<REDACTED:length=N> and the response says redacted=true. A secure (or "
+            "secret=true) value is pasted rather than keyed, and the pasteboard is "
+            "cleared afterwards. `length_check` reports the character count AX reads "
+            "back; a short count in a secure field returns ok=false with "
+            "`typed_length_mismatch`."
         ),
         "inputSchema": {
             "type": "object",
             "required": ["session_id", "text"],
             "properties": {
+                "require_focus": {"type": "boolean", "default": True, "description": "Simulator path. Default true: when host AX reports that no text field has focus, return error `no_keyboard_focus` before sending anything. Pass false for inputs that are not accessible text fields."},
                 "secret": {"type": "boolean", "default": False, "description": "Store the typed value as <REDACTED:length=N> in actions.jsonl and recordings. Applied automatically when the focused field is a secure field or cannot be classified."},
                 "secret_key": {"type": "string", "description": "Name for a redacted value; replay fills it from SIMDRIVE_REPLAY_SECRET_<KEY>. Defaults to the field's accessibility identifier, else DEFAULT."},
                 "session_id": {"type": "string"},

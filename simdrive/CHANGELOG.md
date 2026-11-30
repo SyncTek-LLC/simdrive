@@ -15,6 +15,19 @@
 
 ## [Unreleased]
 
+### Changed: type_text checks its own result
+
+- When host accessibility reports that no text field has focus, `type_text`
+  returns `no_keyboard_focus` before sending anything, instead of
+  `dispatch_succeeded: true`. `require_focus=false` turns the check off.
+- A value for a secure field (or any `secret=true` value) is pasted with
+  Cmd-V instead of keyed one character at a time, and the simulator pasteboard
+  is cleared afterwards, also when the paste fails.
+- `length_check` reports the character count accessibility reads back from the
+  field. A short count in a secure field returns `ok: false` with
+  `typed_length_mismatch`; in a plain field it is reported only, because
+  autocorrect can change the length.
+
 ### Added: secret redaction, on by default
 
 - Every simulator screenshot is captured to a private temporary folder, secure

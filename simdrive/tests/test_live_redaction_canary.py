@@ -20,8 +20,9 @@ pytestmark = pytest.mark.live
 
 UDID = os.environ.get("SIMDRIVE_LIVE_UDID_A")
 BUNDLE = "io.synctek.specterqa.testkit"
-CANARY = "Zq7Canary"      # into the secure field
-CONTROL = "Ctrl8Visible"  # into a plain field, must be found
+# Letters OCR does not confuse (no l/1/I/0/O), so a miss is not a misread.
+CANARY = "WombatQuest"    # into the secure field
+CONTROL = "MangoKiwiTen"  # into a plain field, must be found
 
 
 def _mark(marks, *, role=None, text=None):
@@ -86,3 +87,30 @@ def test_canary_absent_from_session_folder_and_every_png(tmp_path, monkeypatch):
     assert _ocr_hits(tmp_path, CANARY) == []
     metas = list(tmp_path.rglob("*.meta.json"))
     assert any('"redacted": true' in p.read_text() for p in metas), "no PNG was masked"
+
+
+@pytest.mark.skipif(not UDID, reason="needs a claimed, booted sim with TestKitApp")
+def test_secure_typing_is_pasted_verified_and_leaves_no_pasteboard(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMDRIVE_HOME", str(tmp_path))
+    from simdrive import errors, server, session, sim
+
+    session._SESSIONS.clear()
+    out = server.call_tool("session_start", {"udid": UDID, "app_bundle_id": BUNDLE})
+    sid = out["session_id"]
+    try:
+        time.sleep(2)
+        obs = server.call_tool("observe", {"session_id": sid})
+        # fresh launch: nothing focused, so nothing may be sent
+        with pytest.raises(errors.SimdriveError) as e:
+            server.call_tool("type_text", {"session_id": sid, "text": "x"})
+        assert e.value.code == "no_keyboard_focus"
+
+        pw = _mark(obs["marks"], role="secure_text_field")
+        r = server.call_tool("type_text", {"session_id": sid, "text": "123456789",
+                                           "tap_first": {"mark": pw["id"]}})
+        assert r["injection_method"] == "paste", r
+        assert r["length_check"] == {"verified": True, "expected": 9, "landed": 9}, r
+        assert r["ok"] is True
+        assert sim.get_pasteboard(UDID) == ""
+    finally:
+        server.call_tool("session_end", {"session_id": sid, "terminate_app": True})

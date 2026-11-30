@@ -164,8 +164,9 @@ def _stub_io(monkeypatch, tmp_path, focus_state, identifier="field_password"):
         return Observation(screenshot_path=p, annotated_path=None, screenshot_w=300,
                            screenshot_h=200, window_bounds=None, captured_at=0.0, marks=[])
     monkeypatch.setattr(obs_mod, "observe", fake_observe)
-    for name in ("tap", "type_text", "press_key"):
+    for name in ("tap", "type_text", "press_key", "paste_text"):
         monkeypatch.setattr(act, name, lambda *a, **k: None)
+    monkeypatch.setattr(ax, "focused_text_field", lambda *a, **k: None)
     monkeypatch.setattr(act, "_backend", lambda: "hid")
     monkeypatch.setattr(hid_inject, "chord", lambda *a, **k: None)
     field = None if focus_state in ("none", "unknown") else {
