@@ -15,6 +15,18 @@
 
 ## [Unreleased]
 
+### Fixed: a tap that cannot be placed is an error
+
+- `tap` returns `tap_point_unavailable` instead of `ok: true` when its point
+  cannot be computed: a point off the screenshot, a device screen size that
+  cannot be read or is zero, no usable Simulator window, or (real devices) a
+  pixel-to-point scale WDA cannot report. Replay taps fail the same way.
+- `tap` now reports the point it actually sent in `screen_x`/`screen_y`, with
+  `coordinate_space` (`device_points` or `mac_screen_points`), instead of
+  `(0, 0)`.
+- On real devices, `swipe` and the other gestures still fall back to scale
+  1.0 when WDA cannot report the window size; `tap` no longer does.
+
 ### Added: launch arguments, environment, defaults seed, and `relaunch`
 
 - `session_start` takes `launch_args` (array), `env` (object; passed to the app

@@ -66,6 +66,8 @@ def _mock_wda(session_id: str = "open-sid") -> MagicMock:
     """Return a MagicMock WdaClient with an open session."""
     m = MagicMock()
     m._session_id = session_id
+    # A real WDA answers the window size; tap needs it to convert to points.
+    m.window_size_points.return_value = (440, 1434)
     return m
 
 
@@ -320,11 +322,62 @@ def test_scale_fallback_does_not_pollute_module_cache(tmp_path, caplog):
 
     from simdrive import server
     with caplog.at_level(logging.WARNING):
-        server.tool_tap({"session_id": s.session_id, "x": 300, "y": 600})
+        # swipe keeps the 1.0 fallback; tap refuses it (see the test below).
+        server.tool_swipe({"session_id": s.session_id,
+                           "x1": 300, "y1": 600, "x2": 300, "y2": 900})
 
     # Fallback used; session cache holds 1.0 but module cache must be empty.
     assert s.pixel_per_point_scale == 1.0
     assert s.device.udid not in server._SCALE_CACHE_BY_UDID
+
+
+def test_tap_refuses_when_the_scale_cannot_be_measured(tmp_path):
+    """A 1.0 guess on a 3x device sends the tap to a third of its target; the
+    tap reported success and the app did nothing (known defect, 2026-08-17)."""
+    import httpx
+    wda = _mock_wda()
+    wda.window_size_points.side_effect = httpx.HTTPError("connection refused")
+    s = _make_device_session(tmp_path, screenshot_w=1320, screenshot_h=2868, wda_client=wda)
+    from simdrive import errors, server
+    with pytest.raises(errors.SimdriveError) as e:
+        server.tool_tap({"session_id": s.session_id, "x": 300, "y": 600})
+    assert e.value.code == "tap_point_unavailable"
+    wda.tap.assert_not_called()
+
+
+def test_tap_refuses_after_an_earlier_fallback_was_cached(tmp_path):
+    """A swipe's 1.0 fallback cached on the session must not let a tap through."""
+    import httpx
+    wda = _mock_wda()
+    wda.window_size_points.side_effect = httpx.HTTPError("down")
+    s = _make_device_session(tmp_path, screenshot_w=1320, screenshot_h=2868, wda_client=wda)
+    from simdrive import errors, server
+    server.tool_swipe({"session_id": s.session_id, "x1": 1, "y1": 1, "x2": 2, "y2": 2})
+    with pytest.raises(errors.SimdriveError):
+        server.tool_tap({"session_id": s.session_id, "x": 300, "y": 600})
+    wda.tap.assert_not_called()
+
+
+def test_tap_off_the_screenshot_is_refused(tmp_path):
+    wda = _mock_wda()
+    s = _make_device_session(tmp_path, screenshot_w=1320, screenshot_h=2868, wda_client=wda)
+    from simdrive import errors, server
+    with pytest.raises(errors.SimdriveError) as e:
+        server.tool_tap({"session_id": s.session_id, "x": 5000, "y": 600})
+    assert e.value.code == "tap_point_unavailable"
+    wda.tap.assert_not_called()
+
+
+def test_device_tap_reports_the_point_it_sent(tmp_path):
+    wda = _mock_wda()
+    wda.window_size_points.return_value = (440, 956)
+    s = _make_device_session(tmp_path, screenshot_w=1320, screenshot_h=2868, wda_client=wda)
+    from simdrive import server
+    out = server.tool_tap({"session_id": s.session_id, "x": 300, "y": 600,
+                           "verify_change": False})
+    assert (out["screen_x"], out["screen_y"]) == (100.0, 200.0)
+    assert out["coordinate_space"] == "device_points"
+    wda.tap.assert_called_once_with(100.0, 200.0)
 
 
 def test_scale_swipe_converts_both_endpoints(tmp_path):
@@ -362,12 +415,13 @@ def test_scale_window_size_http_error_defaults_to_1(tmp_path, caplog):
 
     from simdrive import server
     with caplog.at_level(logging.WARNING):
-        # Must NOT raise.
-        server.tool_tap({"session_id": s.session_id, "x": 300, "y": 600})
+        # Must NOT raise (swipe keeps the fallback; tap does not).
+        server.tool_swipe({"session_id": s.session_id,
+                           "x1": 300, "y1": 600, "x2": 300, "y2": 900})
 
-    # With scale=1.0 fallback, pixel coords reach wda.tap unchanged.
-    wda.tap.assert_called_once()
-    args = wda.tap.call_args[0]
+    # With scale=1.0 fallback, pixel coords reach wda.swipe unchanged.
+    wda.swipe.assert_called_once()
+    args = wda.swipe.call_args[0]
     assert args[0] == pytest.approx(300.0, rel=1e-3)
     assert args[1] == pytest.approx(600.0, rel=1e-3)
     # A warning must have been logged.

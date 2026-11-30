@@ -51,3 +51,24 @@ def test_args_env_seed_reach_the_app_and_relaunch_replaces_them(tmp_path, monkey
         assert [l["kind"] for l in rec["launches"]] == ["session_start", "relaunch"]
     finally:
         server.call_tool("session_end", {"session_id": sid, "terminate_app": True})
+
+
+@pytest.mark.skipif(not UDID, reason="needs a claimed, booted sim with TestKitApp")
+def test_live_tap_reports_its_point_and_refuses_an_off_screen_one(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMDRIVE_HOME", str(tmp_path))
+    from simdrive import errors, server, session
+
+    session._SESSIONS.clear()
+    sid = server.call_tool("session_start", {"udid": UDID, "app_bundle_id": BUNDLE})["session_id"]
+    try:
+        obs = server.call_tool("observe", {"session_id": sid})
+        w, h = obs["screenshot_size_pixels"]
+        r = server.call_tool("tap", {"session_id": sid, "x": w // 2, "y": h // 3,
+                                     "verify_change": False})
+        assert (r["screen_x"], r["screen_y"]) != (0, 0)
+        assert r["coordinate_space"] == "device_points"
+        with pytest.raises(errors.SimdriveError) as e:
+            server.call_tool("tap", {"session_id": sid, "x": w + 50, "y": 10})
+        assert e.value.code == "tap_point_unavailable"
+    finally:
+        server.call_tool("session_end", {"session_id": sid, "terminate_app": True})

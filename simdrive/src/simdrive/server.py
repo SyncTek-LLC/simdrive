@@ -155,7 +155,7 @@ def _wda_client_for(udid: str):
 _SCALE_CACHE_BY_UDID: dict[str, float] = {}
 
 
-def _session_scale(s, wda=None) -> float:
+def _session_scale(s, wda=None, strict: bool = False) -> float:
     """Return the pixel-per-logical-point scale for a device session (F-006).
 
     WDA input endpoints (tap, swipe) expect logical points — the same coordinate
@@ -193,8 +193,22 @@ def _session_scale(s, wda=None) -> float:
     if s.target != "device":
         return 1.0
 
+    # strict=True (tap): a guessed 1.0 puts a hi-DPI tap at a third of its
+    # target, so a scale that could not be measured is an error, not a guess.
+    def _fallback(reason: str) -> float:
+        if strict:
+            raise errors.SimdriveError(
+                code="tap_point_unavailable",
+                message=f"Cannot convert the tap to device points: {reason}.",
+                details={"udid": s.device.udid},
+            )
+        s.pixel_per_point_scale = 1.0
+        s._scale_is_fallback = True  # type: ignore[attr-defined]
+        return 1.0
+
     # Return cached value if already computed for this session.
-    if s.pixel_per_point_scale is not None:
+    if s.pixel_per_point_scale is not None and not (
+            strict and getattr(s, "_scale_is_fallback", False)):
         return s.pixel_per_point_scale
 
     # Module-level cache: same UDID across sessions. Populate the session
@@ -220,10 +234,9 @@ def _session_scale(s, wda=None) -> float:
             "(udid=%r): %s. Falling back to scale=1.0.",
             udid, exc,
         )
-        s.pixel_per_point_scale = 1.0
         # Do NOT populate the module cache with a fallback — it would mask
         # transient WDA failures forever for this UDID.
-        return 1.0
+        return _fallback(f"WDA window size unavailable ({exc})")
 
     if w_pts <= 0 or h_pts <= 0:
         _log.warning(
@@ -231,8 +244,7 @@ def _session_scale(s, wda=None) -> float:
             "Falling back to scale=1.0.",
             w_pts, h_pts, udid,
         )
-        s.pixel_per_point_scale = 1.0
-        return 1.0
+        return _fallback(f"WDA reported window size {w_pts}x{h_pts}")
 
     scale_w = sw / w_pts
     scale_h = sh / h_pts
@@ -243,6 +255,7 @@ def _session_scale(s, wda=None) -> float:
             scale_w, scale_h, udid,
         )
     s.pixel_per_point_scale = scale_w
+    s._scale_is_fallback = False  # type: ignore[attr-defined]
     _SCALE_CACHE_BY_UDID[udid] = scale_w
     return scale_w
 
@@ -1500,8 +1513,15 @@ def tool_tap(arguments: dict) -> dict:
             wda = s.wda_client or _wda_client_for(s.device.udid)
             # Pass the already-resolved wda to _session_scale to avoid a second
             # _wda_client_for() call (F-006: single resolution per tap call).
-            scale = _session_scale(s, wda=wda)
-            wda.tap(float(x) / scale, float(y) / scale)
+            scale = _session_scale(s, wda=wda, strict=True)
+            if not (0 <= x < sw and 0 <= y < sh):
+                raise errors.SimdriveError(
+                    code="tap_point_unavailable",
+                    message=f"tap point ({x}, {y}) is outside the {sw}x{sh} screenshot.",
+                    details={"x": x, "y": y, "screenshot_size_pixels": [sw, sh]},
+                )
+            pt_x, pt_y = round(float(x) / scale, 2), round(float(y) / scale, 2)
+            wda.tap(pt_x, pt_y)
             s.last_action_at = _now()
         except Exception:
             # WDA tap failed — still record the step if active recording session.
@@ -1521,8 +1541,9 @@ def tool_tap(arguments: dict) -> dict:
             "ok": True,
             "pixel_x": x,
             "pixel_y": y,
-            "screen_x": 0,
-            "screen_y": 0,
+            "screen_x": pt_x,
+            "screen_y": pt_y,
+            "coordinate_space": "device_points",
             "screenshot_size_pixels": [sw, sh],
             "resolved_via": resolved_via,
         }
@@ -1553,7 +1574,15 @@ def tool_tap(arguments: dict) -> dict:
     verify_change = bool(arguments.get("verify_change", True))
     verify_pre_path = s.last_screenshot_path if verify_change else None
 
-    sx, sy = act.tap(x, y, sw, sh, udid=s.device.udid)
+    try:
+        sx, sy = act.tap(x, y, sw, sh, udid=s.device.udid)
+    except act.ActError as exc:
+        raise errors.SimdriveError(
+            code="tap_point_unavailable",
+            message=f"Tap not sent: {exc}",
+            details={"x": x, "y": y, "screenshot_size_pixels": [sw, sh],
+                     "resolved_via": resolved_via},
+        ) from exc
     s.last_action_at = _now()
     args = {"x": x, "y": y, "screenshot_w": sw, "screenshot_h": sh}
     # Persist stable_id + stable_id_loose + text alongside pixel coords so replay
@@ -1586,6 +1615,8 @@ def tool_tap(arguments: dict) -> dict:
         "pixel_y": y,
         "screen_x": sx,
         "screen_y": sy,
+        "coordinate_space": ("device_points" if act._backend() == "hid"
+                             else "mac_screen_points"),
         "screenshot_size_pixels": [sw, sh],
         "resolved_via": resolved_via,
     }
