@@ -162,6 +162,13 @@ at replay. New tool: `relaunch` (42 tools).
   and recognizer confidence, and the screenshot of every read. The
   `simdrive replay` CLI prints the same evidence.
 
+### Security: dependency updates
+
+- Pillow 13.0.0 (was 12.3.0), mcp 1.30.0 (was 1.28.1; includes the fix for
+  CVE-2026-59951), certifi 2026.11.20 and dnspython 2.9.2. The Pillow and mcp
+  minimum versions are raised so a fresh install cannot resolve the older
+  releases.
+
 ## [1.0.0b14] — 2026-09-20
 
 This release closes the biggest correctness gap in `version()`'s drift check,
