@@ -15,6 +15,20 @@
 
 ## [Unreleased]
 
+### Added: a complete session record
+
+- `session_start` writes `session.json` in the session folder: UDID, device,
+  OS, bundle id, launch arguments and environment, the launch-verification
+  result, the simdrive version and git commit, the sha256 of the installed app
+  executable and of `<App>.debug.dylib` when present, and the start time. The
+  response includes its path as `session_json`. `session_end` adds `ended_at`.
+- `actions.jsonl` now also gets rows for `observe`, `logs`, `app_defaults`
+  (keys only), `set_app_defaults` (values under secret-looking keys masked),
+  `dismiss_sheet` and `session_end`.
+- A failed write to `actions.jsonl` or `session.json` is no longer ignored.
+  The next response for that session carries
+  `session_record: {degraded: true, errors: [...]}`.
+
 ### Fixed: accessibility reads the right simulator when several are booted
 
 - Host accessibility now binds to a simulator by its exact device name and OS

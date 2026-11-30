@@ -75,7 +75,7 @@ from typing import Optional
 
 from . import (
     __version__, act, ax, diagnostics, errors, motion, observe, perf, prefs,
-    recorder, robustness, session, sim, som,
+    recorder, robustness, session, session_record, sim, som,
 )
 from .cloud.middleware.quotas import check_local_quota
 from .license.gate import gate as _entitlement_gate
@@ -824,13 +824,19 @@ def tool_session_start(arguments: dict) -> dict:
         lv = s.launch_verification
         out["crash_report_path"] = lv.get("crash_report_path")
         out["recovery"] = lv.get("recovery")
+    if getattr(s, "workdir", None) is not None:
+        out["session_json"] = str(session_record.path_for(s))
+    if isinstance(s, session.Session):
+        status = session.take_record_status(s)
+        if status:
+            out["session_record"] = status
     return out
 
 
 def tool_session_end(arguments: dict) -> dict:
     _entitlement_gate()
     sid = arguments["session_id"]
-    session.end(sid, terminate_app=bool(arguments.get("terminate_app", True)))
+    ended = session.end(sid, terminate_app=bool(arguments.get("terminate_app", True)))
     # Tear down the host-AX announcement observer once the last session ends.
     # The observer attaches an AXObserver run-loop source to the Simulator
     # process, which engages the simulator's accessibility globally — apps then
@@ -846,7 +852,12 @@ def tool_session_end(arguments: dict) -> dict:
         remaining = []
     if not remaining:
         ax.stop_announcement_observer()
-    return {"ended": sid}
+    out: dict = {"ended": sid}
+    if ended is not None:
+        status = session.take_record_status(ended)
+        if status:
+            out["session_record"] = status
+    return out
 
 
 def tool_session_status(arguments: dict) -> dict:
@@ -1022,6 +1033,15 @@ def tool_observe(arguments: dict) -> dict:
         # read screenshot_path from disk.
         if bool(arguments.get("include_screenshot_b64", False)):
             result["screenshot_b64"] = base64.b64encode(png_bytes).decode("ascii")
+        session.append_action(s, {
+            "action": "observe",
+            "args": {k: v for k, v in arguments.items() if k != "session_id"},
+            "screenshot_path": str(screenshot_path),
+            "annotated_path": str(annotated_path) if annotated_path else None,
+            "marks": len(emitted_marks),
+            "backend": "wda",
+            "at": _now(),
+        })
         return result
 
     obs = observe.observe(
@@ -1054,6 +1074,17 @@ def tool_observe(arguments: dict) -> dict:
     if obs.marks:
         s.last_marks = [m.to_dict() for m in obs.marks]
     s.last_action_at = _now()
+    session.append_action(s, {
+        "action": "observe",
+        "args": {k: v for k, v in arguments.items() if k != "session_id"},
+        "screenshot_path": str(obs.screenshot_path),
+        "annotated_path": str(obs.annotated_path) if obs.annotated_path else None,
+        "marks": len(obs.marks),
+        "resolution_method": obs.resolution_method,
+        "degraded": obs.degraded,
+        "degraded_reason": obs.degraded_reason,
+        "at": _now(),
+    })
     return obs.to_dict()
 
 
@@ -2108,6 +2139,13 @@ def tool_logs(arguments: dict) -> dict:
     # Echo level/last so the agent can tell what noise floor and window produced
     # this payload — "the app logged nothing" and "we only looked at the last
     # 30 seconds of default-level records" are very different facts.
+    session.append_action(s, {
+        "action": "logs",
+        "args": {"lines": lines, "predicate": predicate,
+                 "predicate_kind": predicate_kind, "level": level, "last": last},
+        "returned_lines": len(text.splitlines()),
+        "at": _now(),
+    })
     return {
         "ok": True,
         "lines": len(text.splitlines()),
@@ -2155,6 +2193,14 @@ def tool_app_defaults(arguments: dict) -> dict:
     keys = [str(k) for k in raw_keys] if raw_keys else None
     result = prefs.read_defaults(s.device.udid, bundle_id, keys=keys)
     s.last_action_at = _now()
+    values = result.get("values") if isinstance(result, dict) else None
+    session.append_action(s, {
+        "action": "app_defaults",
+        "args": {"bundle_id": bundle_id, "keys": keys},
+        # Keys only: values read back can hold tokens.
+        "returned_keys": sorted(values) if isinstance(values, dict) else None,
+        "at": _now(),
+    })
     return {"ok": True, "bundle_id": bundle_id, **result}
 
 
@@ -2173,6 +2219,11 @@ def tool_set_app_defaults(arguments: dict) -> dict:
     except sim.SimError as exc:
         raise errors.invalid_argument("values", values, str(exc))
     s.last_action_at = _now()
+    session.append_action(s, {
+        "action": "set_app_defaults",
+        "args": {"bundle_id": bundle_id, "values": session_record.mask_secret_values(values)},
+        "at": _now(),
+    })
     return {"ok": True, "bundle_id": bundle_id, **result}
 
 
@@ -2584,6 +2635,12 @@ def tool_dismiss_sheet(arguments: dict) -> dict:
     else:
         act.swipe(x_mid, y_start, x_mid, y_end, sw, sh, 300, udid=s.device.udid)
     s.last_action_at = _now()
+    session.append_action(s, {
+        "action": "dismiss_sheet",
+        "args": {"direction": direction},
+        "resolved": {"x": x_mid, "y_start": y_start, "y_end": y_end},
+        "at": _now(),
+    })
     return {"ok": True, "direction": direction}
 
 
@@ -4093,6 +4150,20 @@ def _check_quota_for_call(name: str, arguments: dict) -> None:
     check_local_quota(name, s)
 
 
+def _attach_record_status(arguments: dict, result) -> None:
+    """Add ``session_record`` to *result* when this session's record has new
+    write failures (actions.jsonl or session.json). session_end reports its own."""
+    if not isinstance(result, dict) or "session_record" in result:
+        return
+    sid = arguments.get("session_id")
+    s = session._SESSIONS.get(sid) if sid else None
+    if s is None:
+        return
+    status = session.take_record_status(s)
+    if status:
+        result["session_record"] = status
+
+
 def call_tool(name: str, arguments: dict) -> dict:
     """Sync tool dispatcher — for non-MCP callers (CLI smokes, direct test calls).
 
@@ -4108,6 +4179,7 @@ def call_tool(name: str, arguments: dict) -> dict:
                 )
             _check_quota_for_call(name, arguments or {})
             result = handler(arguments or {})
+            _attach_record_status(arguments or {}, result)
             # F#1 — inject `_simdrive_warning` + `_simdrive_action` and
             # schedule a re-exec when the running server is stale relative
             # to the on-disk wheel. The handler's response still ships
@@ -4133,6 +4205,7 @@ async def call_tool_async(name: str, arguments: dict) -> dict:
                 result = await handler(arguments or {})
             else:
                 result = handler(arguments or {})
+            _attach_record_status(arguments or {}, result)
             _maybe_handle_drift(result)
             return result
     raise ValueError(f"unknown tool: {name}")

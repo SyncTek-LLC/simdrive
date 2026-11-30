@@ -42,6 +42,11 @@ class Session:
     # tool surface lifts these into the session_start response so the agent
     # sees the failure on the first roundtrip instead of after multiple taps.
     launch_verification: Optional[dict] = None
+    # Failures to write actions.jsonl / session.json. A record that silently
+    # misses rows reads as a complete one, so each failure is kept here and
+    # reported to the caller on the next tool response.
+    record_errors: list = field(default_factory=list)
+    record_errors_reported: int = 0
 
 
 def _workroot() -> Path:
@@ -49,21 +54,55 @@ def _workroot() -> Path:
     return Path(base)
 
 
-def append_action(s: "Session", record: dict) -> None:
+def append_action(s: "Session", record: dict) -> bool:
     """Append an action entry to the session's actions.jsonl audit log.
 
     One JSON object per line. Records every act-tool call (with args, resolved
     target, screenshot paths, timestamp) so a session directory is a complete
     artifact — no need to call record_start to capture a flow.
+
+    A write failure does not fail the tool, but it is not dropped either: it
+    is added to ``s.record_errors`` and the next tool response for this session
+    carries ``session_record.degraded = true``. Returns False on failure.
     """
     import json as _json
     log_path = s.workdir / "actions.jsonl"
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a") as f:
-            f.write(_json.dumps(record) + "\n")
-    except Exception:
-        pass  # never fail the act tool because of audit logging
+            f.write(_json.dumps(record, default=str) + "\n")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        note_record_error(s, record.get("action"), f"{type(exc).__name__}: {exc}")
+        return False
+
+
+def note_record_error(s: "Session", what, error: str) -> None:
+    s.record_errors.append({"at": time.time(), "what": what, "error": error})
+
+
+def take_record_status(s: "Session") -> Optional[dict]:
+    """Errors not yet reported to a caller, as a ``session_record`` block.
+
+    Returns None when every row so far was written.
+    """
+    new = s.record_errors[s.record_errors_reported:]
+    if not new:
+        return None
+    s.record_errors_reported = len(s.record_errors)
+    return {
+        "degraded": True,
+        "errors": new,
+        "total_errors": len(s.record_errors),
+        "workdir": str(s.workdir),
+    }
+
+
+def _write_start_record(s: "Session", **kw) -> None:
+    from . import session_record
+    err = session_record.write(s, session_record.build_start_record(s, **kw))
+    if err:
+        note_record_error(s, "session.json", err)
 
 
 # F#2 — launch-verification settle parameters.
@@ -193,6 +232,7 @@ def start(
             s.state = result["state"]
             s.launch_verification = result  # type: ignore[attr-defined]
 
+    _write_start_record(s, verify_launch=verify_launch)
     _SESSIONS[sid] = s
     return s
 
@@ -390,6 +430,7 @@ def _start_device(
             s.state = result["state"]
             s.launch_verification = result  # type: ignore[attr-defined]
 
+    _write_start_record(s, verify_launch=verify_launch)
     _SESSIONS[sid] = s
     return s
 
@@ -476,15 +517,24 @@ def get(session_id: str) -> Session:
     return s
 
 
-def end(session_id: str, terminate_app: bool = True) -> None:
+def end(session_id: str, terminate_app: bool = True) -> Optional[Session]:
+    """End a session; returns it (or None when unknown) so the caller can
+    report its record status."""
     s = _SESSIONS.pop(session_id, None)
     if not s:
-        return
+        return None
+    append_action(s, {"action": "session_end", "args": {"terminate_app": terminate_app},
+                      "at": time.time()})
+    from . import session_record
+    err = session_record.update(s, ended_at=time.time())
+    if err:
+        note_record_error(s, "session.json", err)
     if terminate_app and s.app_bundle_id:
         try:
             sim.terminate_app(s.device.udid, s.app_bundle_id)
         except Exception:
             pass
+    return s
 
 
 def all_sessions() -> list[Session]:
