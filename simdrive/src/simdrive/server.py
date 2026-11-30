@@ -803,6 +803,9 @@ def tool_session_start(arguments: dict) -> dict:
         device_name=device_name, os_version=os_version, udid=udid,
         app_bundle_id=app_bundle_id, target=target,
         verify_launch=verify_launch,
+        launch_args=arguments.get("launch_args"),
+        launch_env=arguments.get("env"),
+        seed=arguments.get("seed"),
     )
     out = {
         "session_id": s.session_id,
@@ -858,6 +861,21 @@ def tool_session_end(arguments: dict) -> dict:
         if status:
             out["session_record"] = status
     return out
+
+
+def tool_relaunch(arguments: dict) -> dict:
+    """Terminate and relaunch the session's app (simulator only)."""
+    _entitlement_gate()
+    s = session.get(arguments["session_id"])
+    result = session.relaunch(
+        s,
+        launch_args=arguments.get("launch_args"),
+        launch_env=arguments.get("env"),
+        seed=arguments.get("seed"),
+        verify_launch=bool(arguments.get("verify_launch", True)),
+    )
+    s.last_action_at = _now()
+    return {"ok": True, "session_id": s.session_id, **result}
 
 
 def tool_session_status(arguments: dict) -> dict:
@@ -3244,6 +3262,9 @@ _TOOLS: list[dict] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "launch_args": {"type": "array", "items": {"type": "string"}, "description": "Simulator only. Arguments passed to the app at launch (e.g. [\"-UITestMode\", \"YES\"]). Recorded in session.json."},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Simulator only. Environment variables for the app (passed as SIMCTL_CHILD_<NAME>). Recorded in session.json; values under secret-looking names are masked there."},
+                "seed": {"type": "object", "description": "Simulator only. NSUserDefaults {key: value} written into the app's preferences before launch (the app is terminated first). Every key must verify on disk or session_start fails with seed_unverified."},
                 "target": {"type": "string", "enum": ["simulator", "device"], "default": "simulator", "description": "'simulator' (default) or 'device' for a real iPhone/iPad. Real-device sessions support observe, logs, app lifecycle, and (after `simdrive bootstrap-device`) tap/swipe/type_text/press_key via WebDriverAgent."},
                 "device": {"type": "string", "description": "Device name, e.g. 'iPhone 17 Pro'. Optional if a sim is already booted. Alias: 'device_name'."},
                 "device_name": {"type": "string", "description": "Alias for 'device'. Accepted by the handler but missing from this schema until INIT-2026-641 item 4.2, so no agent could discover it."},
@@ -3256,6 +3277,28 @@ _TOOLS: list[dict] = [
             },
         },
         "handler": tool_session_start,
+    },
+    {
+        "name": "relaunch",
+        "description": (
+            "(sim only) Terminate and relaunch the session's app, optionally with new "
+            "launch_args, env, or a defaults seed applied before launch. Omitted "
+            "launch_args/env reuse the session's previous ones. Verifies the launch like "
+            "session_start, clears the cached marks (call observe next), and appends the "
+            "launch to session.json `launches`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["session_id"],
+            "properties": {
+                "session_id": {"type": "string"},
+                "launch_args": {"type": "array", "items": {"type": "string"}, "description": "Arguments for the new launch; omit to reuse the previous ones."},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment for the new launch; omit to reuse the previous one."},
+                "seed": {"type": "object", "description": "NSUserDefaults {key: value} to write before the launch."},
+                "verify_launch": {"type": "boolean", "default": True},
+            },
+        },
+        "handler": tool_relaunch,
     },
     {
         "name": "session_end",

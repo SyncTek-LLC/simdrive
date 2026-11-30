@@ -15,6 +15,19 @@
 
 ## [Unreleased]
 
+### Added: launch arguments, environment, defaults seed, and `relaunch`
+
+- `session_start` takes `launch_args` (array), `env` (object; passed to the app
+  as `SIMCTL_CHILD_<NAME>`) and `seed` (NSUserDefaults written before launch,
+  every key verified on disk, else `seed_unverified` and no launch).
+  Simulator only.
+- New tool `relaunch`: terminates and relaunches the session's app, with new
+  `launch_args`/`env`/`seed` or the previous ones, verifies the launch and
+  clears cached marks.
+- Each launch is appended to `launches` in `session.json` with its pid,
+  arguments, environment (secret-looking names masked), seed and launch
+  verification.
+
 ### Changed: type_text checks its own result
 
 - When host accessibility reports that no text field has focus, `type_text`
