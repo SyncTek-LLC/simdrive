@@ -113,6 +113,9 @@ at replay. New tool: `relaunch` (42 tools).
 - When two booted simulators share a name and OS, accessibility calls refuse
   with an ambiguity error instead of reading or acting on whichever window
   came first, and `observe` falls back to OCR.
+- `pyobjc-framework-ApplicationServices` is now a declared dependency. A
+  fresh `pip install simdrive` did not include it, so host accessibility was
+  unavailable and `observe` used OCR only.
 - `observe` keeps accessibility marks when other sessions drive differently
   named simulators. Before, any second simulator session switched every
   session to OCR.

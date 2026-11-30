@@ -41,6 +41,9 @@ dependencies = [
     # and the other StreamableHTTP advisories fixed in that release.
     "mcp>=1.30.0,<2.0",
     "prometheus-client>=0.19",
+    # Host accessibility (ax.py) imports ApplicationServices; without it AX
+    # perception and secure-field classification fall back to OCR.
+    "pyobjc-framework-ApplicationServices>=10.0",
     "pyobjc-framework-Quartz>=10.0",
     "pyobjc-framework-Vision>=10.0",
     "pydantic>=2.0",
