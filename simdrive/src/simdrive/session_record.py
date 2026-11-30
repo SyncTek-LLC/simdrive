@@ -137,6 +137,7 @@ def build_start_record(s, *, launch_args: Optional[list] = None,
                        if s.target == "simulator"
                        else {"error": "not collected for target=device"}),
         "launches": [],
+        "lease": {"pid": os.getpid(), "harness_lock": getattr(s, "harness_lock", None)},
     }
     return record
 

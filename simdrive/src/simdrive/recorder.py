@@ -2457,8 +2457,8 @@ def _observe_for_replay(session: Session) -> dict:
 def _ax_routing_allowed_for_replay(s: Session) -> bool:
     """Replay's entry to the same AX routing rule server.py uses
     (`ax_routing.allowed`); see `server._ax_routing_allowed`."""
-    from . import ax_routing
-    return ax_routing.allowed(s, _session_mod.all_sessions())
+    from . import ax_routing, lease
+    return ax_routing.allowed(s, _session_mod.all_sessions(), lease.live_holders())
 
 
 def _redaction_enabled() -> bool:

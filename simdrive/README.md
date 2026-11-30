@@ -127,6 +127,12 @@ title on the exact device name and OS version, so:
   ambiguity error and `observe` falls back to OCR instead of reading the wrong
   window.
 
+- Each simulator has one simdrive session at a time across all processes:
+  `session_start` takes a lease in `~/.simdrive/locks/<UDID>.lock` and fails
+  with `udid_leased` while another live process holds it. A simulator claimed
+  in the harness pool by another session is refused with
+  `udid_held_by_harness`.
+
 ## Real-device support
 
 Drive a paired iPhone or iPad in addition to the simulator:

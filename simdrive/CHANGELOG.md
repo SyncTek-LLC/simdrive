@@ -15,6 +15,21 @@
 
 ## [Unreleased]
 
+### Added: one simdrive session per simulator across processes
+
+- `session_start` takes a lease file `~/.simdrive/locks/<UDID>.lock` (pid, pid
+  start time, session id, device name and OS) before it boots or launches
+  anything, and fails with `udid_leased` while another live simdrive process
+  holds it. A lease whose process has exited, or whose pid now belongs to a
+  different process, is taken over. `session_end` releases it.
+- When the harness simulator pool has a live lock on the UDID, only the
+  session that claimed it (same `CLAUDE_CODE_SESSION_ID` or
+  `HARNESS_SESSION_ID`, or a descendant of the claiming process) may start a
+  session; others get `udid_held_by_harness`. With no session id to compare,
+  the start is allowed and `harness_lock.status` says `unverified`.
+- The accessibility routing check now counts sessions in other simdrive
+  processes through their leases.
+
 ### Fixed: a tap that cannot be placed is an error
 
 - `tap` returns `tap_point_unavailable` instead of `ok: true` when its point

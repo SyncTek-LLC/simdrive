@@ -75,7 +75,7 @@ from typing import Optional
 
 from . import (
     __version__, act, ax, diagnostics, errors, motion, observe, perf, prefs,
-    recorder, redact, robustness, session, session_record, sim, som,
+    lease, recorder, redact, robustness, session, session_record, sim, som,
 )
 from .cloud.middleware.quotas import check_local_quota
 from .license.gate import gate as _entitlement_gate
@@ -842,6 +842,8 @@ def tool_session_start(arguments: dict) -> dict:
         out["recovery"] = lv.get("recovery")
     if getattr(s, "workdir", None) is not None:
         out["session_json"] = str(session_record.path_for(s))
+    if isinstance(s, session.Session) and s.harness_lock:
+        out["harness_lock"] = s.harness_lock
     if isinstance(s, session.Session):
         status = session.take_record_status(s)
         if status:
@@ -936,12 +938,15 @@ def _ax_routing_allowed(s) -> bool:
     case and observe uses OCR. Differently named simulators can share the
     host safely, which is why pool simulators must have unique names.
 
+    Sessions in other simdrive processes are seen through their UDID leases
+    (lease.py), which carry the device name and OS.
+
     Computed from live session state at call time, not from a flag. A
     headless `simctl boot` device is not detected here; `ax.is_available()`
     catches it downstream and `observe.observe()` falls back to OCR.
     """
     from . import ax_routing
-    return ax_routing.allowed(s, session.all_sessions())
+    return ax_routing.allowed(s, session.all_sessions(), lease.live_holders())
 
 
 def tool_observe(arguments: dict) -> dict:

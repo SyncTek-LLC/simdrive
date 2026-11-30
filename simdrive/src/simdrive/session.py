@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from . import errors, sim
+from . import errors, lease, sim
 from .sim import Device, SimError
 
 
@@ -50,6 +50,8 @@ class Session:
     # What the app was launched with; `relaunch` reuses these unless told otherwise.
     launch_args: list = field(default_factory=list)
     launch_env: dict = field(default_factory=dict)
+    # Harness pool lock decision at session_start (lease.check_harness_lock).
+    harness_lock: Optional[dict] = None
 
 
 def _workroot() -> Path:
@@ -269,6 +271,22 @@ def start(
         if not d:
             raise errors.no_device({"any_booted": True})
 
+    # Take the cross-process lease before booting or launching anything, so a
+    # second agent cannot relaunch an app another agent is driving.
+    sid = secrets.token_urlsafe(8)
+    harness_lock = lease.check_harness_lock(d.udid)
+    lease.acquire(d.udid, sid, device_name=d.name, os_version=d.os_version)
+    try:
+        s = _start_simulator(d, sid, app_bundle_id, verify_launch,
+                             launch_args, launch_env, seed, harness_lock)
+    except BaseException:
+        lease.release(d.udid, sid)
+        raise
+    return s
+
+
+def _start_simulator(d: Device, sid: str, app_bundle_id, verify_launch: bool,
+                     launch_args: list, launch_env: dict, seed, harness_lock) -> Session:
     if not d.is_booted:
         sim.boot(d.udid)
         # Refresh state
@@ -289,7 +307,6 @@ def start(
         except SimError as exc:
             raise SimError(f"sim booted but launch_app({app_bundle_id}) failed: {exc}")
 
-    sid = secrets.token_urlsafe(8)
     workdir = _workroot() / "sessions" / sid
     workdir.mkdir(parents=True, exist_ok=True)
     s = Session(
@@ -300,6 +317,7 @@ def start(
         target="simulator",
         launch_args=launch_args,
         launch_env=launch_env,
+        harness_lock={k: v for k, v in (harness_lock or {}).items() if k != "lock"},
     )
 
     # F#2 — verify the launched app actually reached foreground. Without
@@ -658,6 +676,8 @@ def end(session_id: str, terminate_app: bool = True) -> Optional[Session]:
     s = _SESSIONS.pop(session_id, None)
     if not s:
         return None
+    if s.target == "simulator":
+        lease.release(s.device.udid, s.session_id)
     append_action(s, {"action": "session_end", "args": {"terminate_app": terminate_app},
                       "at": time.time()})
     from . import session_record
