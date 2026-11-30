@@ -350,7 +350,11 @@ def test_screenshot_sampler_reports_its_real_rate(tmp_path):
         shots.append(0.0)
         return dest
 
-    with patch("simdrive.motion.sim.screenshot", side_effect=_fake_screenshot):
+    # Secure-field classification (redact.py) is stubbed: its OCR fallback on
+    # the first frame would use up this 300 ms window on its own.
+    quick = {"regions": [], "method": "stub", "classified": True, "error": None}
+    with patch("simdrive.motion.sim.screenshot", side_effect=_fake_screenshot), \
+         patch("simdrive.redact.classify_screen", return_value=quick):
         paths, times = motion.sample_screenshots("UDID", tmp_path, duration_ms=300, fps=1000)
     assert len(paths) == len(times) >= 2
     # Stamped before the capture call, so the first frame sits at ~0 rather than

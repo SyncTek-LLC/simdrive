@@ -288,7 +288,7 @@ def test_defaults_match_legacy_payload(tmp_path):
     expected = {
         "screenshot_path", "annotated_path", "screenshot_size_pixels",
         "window_bounds_macos", "captured_at", "marks", "recent_logs",
-        "resolution_method", "degraded",
+        "resolution_method", "degraded", "redaction",
     }
     assert set(d.keys()) == expected
     assert d["resolution_method"] == "ocr"

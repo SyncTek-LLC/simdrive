@@ -322,7 +322,7 @@ def test_set_text_finds_field_via_content_group_probe(monkeypatch):
     assert ax._find_text_field(window) is None
 
     res = ax.set_text("iPhone 16 Pro", "5")
-    assert res == {"ok": True, "value": "5"}
+    assert res == {"ok": True, "value": "5", "secure": False}
     assert set_calls["args"] == (field, "AXValue", "5")
 
 

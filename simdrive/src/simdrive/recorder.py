@@ -504,6 +504,7 @@ class Recorder:
             "screenshot_size_pixels": screenshot_size,
             "tags": list(self.tags),
             "target": self.session.target,
+            "redaction": {"enabled": _redaction_enabled()},
             "steps": self.steps,
         }
         if self.requires_block is not None:
@@ -2460,6 +2461,11 @@ def _ax_routing_allowed_for_replay(s: Session) -> bool:
     return ax_routing.allowed(s, _session_mod.all_sessions())
 
 
+def _redaction_enabled() -> bool:
+    from . import redact
+    return redact.enabled()
+
+
 def _mark_center_compat(m) -> tuple[int, int]:
     """Return (cx, cy) pixel centre from a Mark dataclass or dict mark.
 
@@ -2587,7 +2593,8 @@ def _execute_step_for_session(step: dict, session: Session, live_obs: Optional[d
                 sw = sw or args.get("screenshot_w") or 0
                 sh = sh or args.get("screenshot_h") or 0
                 act.tap(xy[0], xy[1], sw, sh, udid=udid)
-        act.type_text(args["text"], udid=udid)
+        from . import redact
+        act.type_text(redact.replay_text(args), udid=udid)
     elif action == "press_key":
         act.press_key(args["key"], udid=udid)
     else:
@@ -2635,7 +2642,8 @@ def _execute_step_device(step: dict, session: Session) -> None:
                     sw = args.get("screenshot_w") or 0
                     sh = args.get("screenshot_h") or 0
                     act.tap(xy[0], xy[1], sw, sh, udid=udid)
-            act.type_text(args["text"], udid=udid)
+            from . import redact
+            act.type_text(redact.replay_text(args), udid=udid)
         elif action == "press_key":
             act.press_key(args["key"], udid=udid)
         else:
@@ -2670,7 +2678,8 @@ def _execute_step_device(step: dict, session: Session) -> None:
             xy = _resolve_focus_target(tap_first, getattr(session, "last_marks", []) or [])
             if xy is not None:
                 wda.tap(float(xy[0]) / scale, float(xy[1]) / scale)
-        wda.type_text(args["text"])
+        from . import redact
+        wda.type_text(redact.replay_text(args))
 
     elif action == "press_key":
         wda.press_key(args["key"])

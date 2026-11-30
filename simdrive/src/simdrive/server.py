@@ -1404,11 +1404,45 @@ def _record_act_step(s, action: str, args: dict, pre_path: Path) -> int | None:
     return step_id
 
 
+def _refuse_reveal_tap(s, arguments: dict, x: int, y: int, matched_mark) -> None:
+    """Refuse a tap on a Show/Reveal control beside a secure field.
+
+    Revealing the field puts the secret on screen as plain text, where
+    secure-field masking no longer applies. ``allow_reveal=true`` opts in.
+    """
+    if bool(arguments.get("allow_reveal", False)):
+        return
+    from . import redact
+    target = matched_mark if matched_mark is not None else redact.mark_at(s.last_marks, x, y)
+    reason = redact.reveal_guard(target, s.last_marks or [])
+    if reason:
+        raise errors.SimdriveError(
+            code="reveal_refused",
+            message=(f"Refusing to tap {_mark_attr(target, 'text')!r}: {reason}. "
+                     "Pass allow_reveal=true to tap it anyway."),
+            details={"target_text": _mark_attr(target, "text"), "reason": reason},
+        )
+
+
+def _typed_text_for_record(s, arguments: dict, text: str, focus: dict) -> tuple[str, dict]:
+    """(text to store in actions.jsonl / recordings, redaction info)."""
+    from . import redact
+    do, reason = redact.should_redact_text(bool(arguments.get("secret", False)), focus)
+    if not do:
+        return text, {"redacted": False}
+    field = (focus or {}).get("field") or {}
+    return redact.placeholder(text), {
+        "redacted": True, "reason": reason,
+        "secret_key": arguments.get("secret_key") or field.get("identifier"),
+    }
+
+
 def tool_tap(arguments: dict) -> dict:
     _entitlement_gate()
     s = session.get(arguments["session_id"])
     sw, sh = _ensure_screenshot_dims(s)
     x, y, resolved_via, matched_mark = _resolve_target_xy(s, arguments)
+    _refuse_reveal_tap(s, arguments, x, y, matched_mark)
     pre_path = s.last_screenshot_path
 
     if s.target == "device":
@@ -1742,13 +1776,21 @@ def tool_type_text(arguments: dict) -> dict:
         pre_path = pre_obs.screenshot_path if pre_obs else s.last_screenshot_path
         wda.type_text(text)
         s.last_action_at = _now()
+        # No host AX on a real device: the field cannot be classified, so the
+        # typed value is stored redacted (fail closed).
+        rec_text, redaction = _typed_text_for_record(
+            s, arguments, text, {"state": "unknown", "reason": "target=device"})
         step_id = None
         if pre_path:
             # F#11: persist focus context (tap_first + clear_first) alongside text so
             # replay can faithfully reproduce a tap-then-type sequence on a multi-field
             # form. Pre-fix this dropped tap_first entirely, leaving replay to rely on
             # whatever field happened to be first responder.
-            rec_args: dict = {"text": text}
+            rec_args: dict = {"text": rec_text}
+            if redaction["redacted"]:
+                rec_args["redaction"] = {"reason": redaction["reason"]}
+                if redaction.get("secret_key"):
+                    rec_args["secret_key"] = redaction["secret_key"]
             if tap_target is not None:
                 rec_args["tap_first"] = tap_target
             if clear_first:
@@ -1756,7 +1798,8 @@ def tool_type_text(arguments: dict) -> dict:
             step_id = _record_act_step(s, "type_text", rec_args, pre_path)
         session.append_action(s, {
             "action": "type_text",
-            "args": {"text": text, "tap_first": tap_target, "clear_first": clear_first},
+            "args": {"text": rec_text, "tap_first": tap_target, "clear_first": clear_first},
+            "redaction": redaction,
             "backend": "wda",
             "at": _now(),
         })
@@ -1773,6 +1816,7 @@ def tool_type_text(arguments: dict) -> dict:
             "dispatch_succeeded": True,
             "keyboard_visible": False,
             "focused_field": focused_field,
+            "redacted": redaction["redacted"],
         }
         if step_id is not None:
             resp["step_id"] = step_id
@@ -1823,6 +1867,10 @@ def tool_type_text(arguments: dict) -> dict:
     except Exception as exc:
         _log.debug("type_text.pre_observe_failed", extra={"error": str(exc)})
         pre_path = s.last_screenshot_path
+    from . import redact
+    focus = redact.classify_focus(s.device.udid, s.device.name, s.device.os_version,
+                                  allow_ax=_ax_routing_allowed(s))
+    rec_text, redaction = _typed_text_for_record(s, arguments, text, focus)
     act.type_text(text, udid=s.device.udid)
     dispatch_succeeded = True  # type_text only reaches here if act.type_text didn't raise
     backend_used = act._backend()  # capture which backend actually dispatched
@@ -1833,7 +1881,11 @@ def tool_type_text(arguments: dict) -> dict:
         # replay can faithfully reproduce a tap-then-type sequence on a multi-field
         # form. Pre-fix this dropped tap_first entirely, leaving replay to rely on
         # whatever field happened to be first responder.
-        rec_args: dict = {"text": text}
+        rec_args: dict = {"text": rec_text}
+        if redaction["redacted"]:
+            rec_args["redaction"] = {"reason": redaction["reason"]}
+            if redaction.get("secret_key"):
+                rec_args["secret_key"] = redaction["secret_key"]
         if tap_target is not None:
             rec_args["tap_first"] = tap_target
         if clear_first:
@@ -1841,7 +1893,9 @@ def tool_type_text(arguments: dict) -> dict:
         step_id = _record_act_step(s, "type_text", rec_args, pre_path)
     session.append_action(s, {
         "action": "type_text",
-        "args": {"text": text, "tap_first": tap_target, "clear_first": clear_first},
+        "args": {"text": rec_text, "tap_first": tap_target, "clear_first": clear_first},
+        "redaction": redaction,
+        "focus": focus.get("state"),
         "at": _now(),
     })
 
@@ -1890,6 +1944,8 @@ def tool_type_text(arguments: dict) -> dict:
         "dispatch_succeeded": dispatch_succeeded,
         "keyboard_visible": keyboard_visible,
         "focused_field": focused_field,
+        "redacted": redaction["redacted"],
+        "focus": focus.get("state"),
     }
     # b4 — disambiguate the false-negative case b3 dogfood surfaced
     # (F-B3-011). When dispatch_succeeded but the post-type observe failed to
@@ -2813,8 +2869,14 @@ def tool_set_text(arguments: dict) -> dict:
     except ax.AXError as exc:
         raise errors.invalid_argument("session_id", arguments["session_id"], str(exc)) from exc
     s.last_action_at = _now()
-    session.append_action(s, {"action": "set_text", "args": dict(arguments),
-                              "result": result, "at": _now()})
+    from . import redact
+    focus = {"state": "secure" if result.get("secure") else "plain"}
+    rec_text, redaction = _typed_text_for_record(s, arguments, str(text), focus)
+    if redaction["redacted"] and "value" in result:
+        result = {**result, "value": rec_text, "redacted": True}
+    logged_args = {**{k: v for k, v in arguments.items() if k != "text"}, "text": rec_text}
+    session.append_action(s, {"action": "set_text", "args": logged_args,
+                              "result": result, "redaction": redaction, "at": _now()})
     return result
 
 
@@ -3239,6 +3301,7 @@ _TOOLS: list[dict] = [
             "type": "object",
             "required": ["session_id"],
             "properties": {
+                "allow_reveal": {"type": "boolean", "default": False, "description": "Allow a tap on a Show/Reveal control next to a secure field. Refused by default (error `reveal_refused`) because a revealed secret is plain text on screen and is no longer masked in screenshots."},
                 "session_id": {"type": "string"},
                 "x": {"type": "integer", "description": "Pixel x (paired with y)."},
                 "y": {"type": "integer", "description": "Pixel y (paired with x)."},
@@ -3294,6 +3357,8 @@ _TOOLS: list[dict] = [
             "type": "object",
             "required": ["session_id", "text"],
             "properties": {
+                "secret": {"type": "boolean", "default": False, "description": "Store the typed value as <REDACTED:length=N> in actions.jsonl and recordings. Applied automatically when the focused field is a secure field or cannot be classified."},
+                "secret_key": {"type": "string", "description": "Name for a redacted value; replay fills it from SIMDRIVE_REPLAY_SECRET_<KEY>. Defaults to the field's accessibility identifier, else DEFAULT."},
                 "session_id": {"type": "string"},
                 "text": {"type": "string", "description": "Text to set into the field."},
                 "identifier": {"type": "string", "description": "Optional accessibilityIdentifier of the target field."},
@@ -3341,6 +3406,7 @@ _TOOLS: list[dict] = [
             "type": "object",
             "required": ["session_id"],
             "properties": {
+                "allow_reveal": {"type": "boolean", "default": False, "description": "Allow a tap on a Show/Reveal control next to a secure field. Refused by default (error `reveal_refused`) because a revealed secret is plain text on screen and is no longer masked in screenshots."},
                 "session_id": {"type": "string"},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
@@ -3393,12 +3459,16 @@ _TOOLS: list[dict] = [
             "carries a `post_state` key with a fresh compact marks array (capped at 20), "
             "screen_changed, ssim_delta, and screenshot_path, reusing the same post-type "
             "observation keyboard_visible is derived from. Pass verify_change=false to "
-            "skip it."
+            "skip it. Secret redaction is on by default: when the focused field is "
+            "secure, cannot be classified, or secret=true, the value is stored as "
+            "<REDACTED:length=N> and the response says redacted=true."
         ),
         "inputSchema": {
             "type": "object",
             "required": ["session_id", "text"],
             "properties": {
+                "secret": {"type": "boolean", "default": False, "description": "Store the typed value as <REDACTED:length=N> in actions.jsonl and recordings. Applied automatically when the focused field is a secure field or cannot be classified."},
+                "secret_key": {"type": "string", "description": "Name for a redacted value; replay fills it from SIMDRIVE_REPLAY_SECRET_<KEY>. Defaults to the field's accessibility identifier, else DEFAULT."},
                 "session_id": {"type": "string"},
                 "text": {"type": "string"},
                 "tap_first": {"type": "object", "description": "Optional focus target: {x,y}, {mark}, or {text}."},

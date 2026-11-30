@@ -540,6 +540,16 @@ _INTERACTIVE_ROLES: dict[str, str] = {
 }
 
 
+def is_secure_element(elem: Any) -> bool:
+    """True for a secure text field, whichever way AX reports it.
+
+    iOS content bridged through the Simulator can surface a secure field as
+    role ``AXSecureTextField`` or as ``AXTextField`` with that subrole.
+    """
+    return (str(_attr(elem, "AXRole") or "") == "AXSecureTextField"
+            or str(_attr(elem, "AXSubrole") or "") == "AXSecureTextField")
+
+
 def _element_label(elem: Any) -> str:
     """Best available human-readable label for *elem*.
 
@@ -547,8 +557,12 @@ def _element_label(elem: Any) -> str:
     precedence the spike's probe used when printing the tree (title/value/
     desc/placeholder), and puts a text field's live value ahead of a static
     description so ``AXTextField`` elements surface what's actually typed.
+    A secure field's value is never used as its label.
     """
-    for name in ("AXTitle", "AXValue", "AXDescription", "AXPlaceholderValue"):
+    names = ("AXTitle", "AXValue", "AXDescription", "AXPlaceholderValue")
+    if is_secure_element(elem):
+        names = ("AXTitle", "AXDescription", "AXPlaceholderValue")
+    for name in names:
         v = _attr(elem, name)
         if v is None:
             continue
@@ -582,6 +596,8 @@ def walk_interactive_elements(
 
     role = str(_attr(root, "AXRole") or "")
     normalized_role = _INTERACTIVE_ROLES.get(role)
+    if normalized_role is not None and is_secure_element(root):
+        normalized_role = "secure_text_field"
     label = _element_label(root)
     if normalized_role is not None or label:
         frame = _frame(root)
@@ -700,6 +716,87 @@ def observe_pixel_elements(
             time.sleep(0.5)
 
     raise last_exc or AXError(f"AX perception failed for {device_name!r}")
+
+
+def _content_group_and_frame(device_name: str, os_version: str | None) -> tuple[Any, dict]:
+    window = select_window(device_name, auto_raise=False, os_version=os_version)
+    group = _resolve_content_group(window) or window
+    gframe = _frame(group)
+    if gframe is None:
+        raise AXError("content group has no readable AXFrame")
+    return group, gframe
+
+
+def secure_field_bboxes(device_name: str, screenshot_w: int, screenshot_h: int,
+                        *, os_version: str | None = None,
+                        maxdepth: int = 60) -> list[list[int]]:
+    """Pixel bboxes ``[x, y, w, h]`` of every secure text field on screen.
+
+    Raises AXError when the window cannot be resolved (so the caller knows the
+    screen was NOT classified); an empty list means "classified, none found".
+    """
+    group, gframe = _content_group_and_frame(device_name, os_version)
+    scale = content_group_scale(gframe, screenshot_w, screenshot_h)
+    out: list[list[int]] = []
+
+    def walk(e: Any, depth: int) -> None:
+        if depth > maxdepth:
+            return
+        if is_secure_element(e):
+            f = _frame(e)
+            if f is not None:
+                out.append(list(ax_frame_to_pixel_bbox(f, gframe, scale)))
+        for c in _children(e):
+            walk(c, depth + 1)
+
+    walk(group, 0)
+    return out
+
+
+_TEXT_ROLES = {"AXTextField", "AXSecureTextField", "AXTextArea", "AXTextView",
+               "AXSearchField", "AXComboBox"}
+
+
+def focused_text_field(device_name: str, *, os_version: str | None = None,
+                       maxdepth: int = 60) -> dict | None:
+    """The focused text input on the device, or None when no field has focus.
+
+    Returns ``{"role", "secure", "identifier", "value_length"}``.
+    ``value_length`` is the character count AX reports for the field's value
+    (a secure field reports one bullet per character), or None when the value
+    is absent or is still the placeholder. Raises AXError when the window
+    cannot be read, which callers must treat as "unknown", not "no focus".
+    """
+    group, _ = _content_group_and_frame(device_name, os_version)
+    found: list[Any] = []
+
+    def walk(e: Any, depth: int) -> None:
+        if found or depth > maxdepth:
+            return
+        role = str(_attr(e, "AXRole") or "")
+        if role in _TEXT_ROLES and bool(_attr(e, "AXFocused")):
+            found.append(e)
+            return
+        for c in _children(e):
+            walk(c, depth + 1)
+
+    walk(group, 0)
+    if not found:
+        return None
+    e = found[0]
+    value = _attr(e, "AXValue")
+    placeholder = _attr(e, "AXPlaceholderValue")
+    value_length = None
+    if value is not None and str(value) != str(placeholder or "\0"):
+        value_length = len(str(value))
+    return {
+        "role": str(_attr(e, "AXRole") or ""),
+        "secure": is_secure_element(e),
+        # str(): PyObjC returns NSString subclasses, which YAML cannot write.
+        "identifier": (str(_attr(e, "AXIdentifier"))
+                       if _attr(e, "AXIdentifier") is not None else None),
+        "value_length": value_length,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -927,7 +1024,7 @@ def set_text(
     err = AXUIElementSetAttributeValue(field, "AXValue", text)
     if err != 0:
         return {"ok": False, "error": f"AXUIElementSetAttributeValue err={err}"}
-    return {"ok": True, "value": text}
+    return {"ok": True, "value": text, "secure": is_secure_element(field)}
 
 
 # ---------------------------------------------------------------------------

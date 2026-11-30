@@ -15,6 +15,21 @@
 
 ## [Unreleased]
 
+### Added: secret redaction, on by default
+
+- Every simulator screenshot is captured to a private temporary folder, secure
+  text fields are painted black, and only then is the PNG written to the
+  session or recording. When host accessibility cannot classify the screen,
+  OCR bullet runs are masked instead and the `redaction` block in `observe`
+  says so.
+- A value typed into a secure field, typed with `secret=true`, or typed into a
+  field that cannot be classified is stored as `<REDACTED:length=N>` in
+  `actions.jsonl` and in recordings. Replay fills it from
+  `SIMDRIVE_REPLAY_SECRET_<KEY>` and fails when that is not set.
+- A tap on a Show/Reveal control next to a secure field is refused with
+  `reveal_refused` unless `allow_reveal=true`.
+- `SIMDRIVE_DISABLE_REDACTION=1` turns redaction off and prints a warning.
+
 ### Added: a complete session record
 
 - `session_start` writes `session.json` in the session folder: UDID, device,
