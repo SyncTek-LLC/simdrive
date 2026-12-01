@@ -1,8 +1,8 @@
 # SimDrive Screenshot & Recording Redaction Spec
 
-> **Status:** SPEC ONLY. [internal-tracker] ships this document. W2 ships the
-> implementation in `simdrive/src/simdrive/redact.py` and wires it into
-> `recorder.py`, `observe.py`, and the on-disk recording writer.
+> **Status:** implemented in 1.0.0b15 (`src/simdrive/redact.py`), on by
+> default. Where the implementation differs from this spec, the section
+> "As built (1.0.0b15)" at the end is correct.
 
 ## Goals
 
@@ -169,3 +169,33 @@ simdrive/tests/fixtures/redaction/         # PNG fixtures + sidecar baselines
 3. Should the sidecar JSON be merged into a single per-recording manifest
    rather than per-screenshot files? Per-screenshot is simpler for atomic
    write/replace; consolidation is a W3 cleanup.
+
+## As built (1.0.0b15)
+
+- **Detection** uses host AX: a secure field is an element whose role or
+  subrole is `AXSecureTextField` (SwiftUI `SecureField` reports role
+  `AXTextField` with that subrole). The label heuristic is not implemented.
+- **When AX cannot classify the screen** (AX unavailable, the window is
+  ambiguous, or the session's AX routing is off), the screenshot is still
+  written: OCR marks that read as a bullet run (`••••`, optionally with one
+  trailing character) are masked instead, and the metadata says
+  `classified_by_ax: false` with the reason. A screenshot is dropped only when
+  classification raises an unexpected error. Dropping every screenshot
+  whenever AX is missing would disable `observe` on headless and multi-sim
+  hosts.
+- **Metadata** is written next to each PNG as `<name>.meta.json` and returned
+  as `redaction` in the `observe` payload.
+- **Typed values** are stored as `<REDACTED:length=N>` when the focused field
+  is secure, when the caller passes `secret=true`, or when the field cannot
+  be classified (fail closed; every `type_text` on a real device is in this
+  case). The step carries `secret_key` (the field's accessibility identifier
+  unless the caller names one). Replay types `SIMDRIVE_REPLAY_SECRET_<KEY>`
+  and fails when it is not set.
+- **Reveal toggles**: a tap on a control labelled Show / Show password /
+  Reveal on the same row as a secure field is refused with `reveal_refused`
+  unless `allow_reveal=true`. With no role information (OCR-only marks), such
+  a label is refused too.
+- **Not covered yet**: screenshots on `target=device` sessions, video frames
+  from `capture_motion`'s video path, and clipboard scrubbing. A plain
+  (non-secure) field that holds a secret typed with `secret=true` is redacted
+  in the logs but not masked in screenshots.

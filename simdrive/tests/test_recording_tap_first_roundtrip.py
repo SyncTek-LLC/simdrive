@@ -101,6 +101,10 @@ def test_type_text_recording_persists_tap_first(tmp_path, monkeypatch):
     # _backend() is consulted inside act.type_text; we patched act.type_text but the
     # response logic also calls act._backend(). Stub it to a known value.
     monkeypatch.setattr(act, "_backend", lambda: "hid")
+    # A plain (non-secure) focused field: an unclassifiable one is stored redacted.
+    from simdrive import redact
+    monkeypatch.setattr(redact, "classify_focus",
+                        lambda *a, **k: {"state": "plain", "reason": None, "field": None})
 
     s = _make_sim_session(tmp_path, last_marks=[m.to_dict() for m in marks])
     s.last_screenshot_path = tmp_path / "stub_pre.png"

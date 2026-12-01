@@ -75,7 +75,7 @@ from typing import Optional
 
 from . import (
     __version__, act, ax, diagnostics, errors, motion, observe, perf, prefs,
-    recorder, robustness, session, sim, som,
+    lease, recorder, redact, robustness, session, session_record, sim, som,
 )
 from .cloud.middleware.quotas import check_local_quota
 from .license.gate import gate as _entitlement_gate
@@ -155,7 +155,7 @@ def _wda_client_for(udid: str):
 _SCALE_CACHE_BY_UDID: dict[str, float] = {}
 
 
-def _session_scale(s, wda=None) -> float:
+def _session_scale(s, wda=None, strict: bool = False) -> float:
     """Return the pixel-per-logical-point scale for a device session (F-006).
 
     WDA input endpoints (tap, swipe) expect logical points — the same coordinate
@@ -193,8 +193,22 @@ def _session_scale(s, wda=None) -> float:
     if s.target != "device":
         return 1.0
 
+    # strict=True (tap): a guessed 1.0 puts a hi-DPI tap at a third of its
+    # target, so a scale that could not be measured is an error, not a guess.
+    def _fallback(reason: str) -> float:
+        if strict:
+            raise errors.SimdriveError(
+                code="tap_point_unavailable",
+                message=f"Cannot convert the tap to device points: {reason}.",
+                details={"udid": s.device.udid},
+            )
+        s.pixel_per_point_scale = 1.0
+        s._scale_is_fallback = True  # type: ignore[attr-defined]
+        return 1.0
+
     # Return cached value if already computed for this session.
-    if s.pixel_per_point_scale is not None:
+    if s.pixel_per_point_scale is not None and not (
+            strict and getattr(s, "_scale_is_fallback", False)):
         return s.pixel_per_point_scale
 
     # Module-level cache: same UDID across sessions. Populate the session
@@ -220,10 +234,9 @@ def _session_scale(s, wda=None) -> float:
             "(udid=%r): %s. Falling back to scale=1.0.",
             udid, exc,
         )
-        s.pixel_per_point_scale = 1.0
         # Do NOT populate the module cache with a fallback — it would mask
         # transient WDA failures forever for this UDID.
-        return 1.0
+        return _fallback(f"WDA window size unavailable ({exc})")
 
     if w_pts <= 0 or h_pts <= 0:
         _log.warning(
@@ -231,8 +244,7 @@ def _session_scale(s, wda=None) -> float:
             "Falling back to scale=1.0.",
             w_pts, h_pts, udid,
         )
-        s.pixel_per_point_scale = 1.0
-        return 1.0
+        return _fallback(f"WDA reported window size {w_pts}x{h_pts}")
 
     scale_w = sw / w_pts
     scale_h = sh / h_pts
@@ -243,6 +255,7 @@ def _session_scale(s, wda=None) -> float:
             scale_w, scale_h, udid,
         )
     s.pixel_per_point_scale = scale_w
+    s._scale_is_fallback = False  # type: ignore[attr-defined]
     _SCALE_CACHE_BY_UDID[udid] = scale_w
     return scale_w
 
@@ -803,6 +816,9 @@ def tool_session_start(arguments: dict) -> dict:
         device_name=device_name, os_version=os_version, udid=udid,
         app_bundle_id=app_bundle_id, target=target,
         verify_launch=verify_launch,
+        launch_args=arguments.get("launch_args"),
+        launch_env=arguments.get("env"),
+        seed=arguments.get("seed"),
     )
     out = {
         "session_id": s.session_id,
@@ -824,13 +840,21 @@ def tool_session_start(arguments: dict) -> dict:
         lv = s.launch_verification
         out["crash_report_path"] = lv.get("crash_report_path")
         out["recovery"] = lv.get("recovery")
+    if getattr(s, "workdir", None) is not None:
+        out["session_json"] = str(session_record.path_for(s))
+    if isinstance(s, session.Session) and s.harness_lock:
+        out["harness_lock"] = s.harness_lock
+    if isinstance(s, session.Session):
+        status = session.take_record_status(s)
+        if status:
+            out["session_record"] = status
     return out
 
 
 def tool_session_end(arguments: dict) -> dict:
     _entitlement_gate()
     sid = arguments["session_id"]
-    session.end(sid, terminate_app=bool(arguments.get("terminate_app", True)))
+    ended = session.end(sid, terminate_app=bool(arguments.get("terminate_app", True)))
     # Tear down the host-AX announcement observer once the last session ends.
     # The observer attaches an AXObserver run-loop source to the Simulator
     # process, which engages the simulator's accessibility globally — apps then
@@ -846,7 +870,27 @@ def tool_session_end(arguments: dict) -> dict:
         remaining = []
     if not remaining:
         ax.stop_announcement_observer()
-    return {"ended": sid}
+    out: dict = {"ended": sid}
+    if ended is not None:
+        status = session.take_record_status(ended)
+        if status:
+            out["session_record"] = status
+    return out
+
+
+def tool_relaunch(arguments: dict) -> dict:
+    """Terminate and relaunch the session's app (simulator only)."""
+    _entitlement_gate()
+    s = session.get(arguments["session_id"])
+    result = session.relaunch(
+        s,
+        launch_args=arguments.get("launch_args"),
+        launch_env=arguments.get("env"),
+        seed=arguments.get("seed"),
+        verify_launch=bool(arguments.get("verify_launch", True)),
+    )
+    s.last_action_at = _now()
+    return {"ok": True, "session_id": s.session_id, **result}
 
 
 def tool_session_status(arguments: dict) -> dict:
@@ -885,29 +929,24 @@ def tool_session_status(arguments: dict) -> dict:
 
 
 def _ax_routing_allowed(s) -> bool:
-    """INIT-2026-641 Wave 2 — explicit single-sim/GUI guard for host AX.
+    """Whether host AX may be used for session *s*.
 
-    Host AX vends whatever Simulator window is currently on-screen; it has no
-    notion of "this call is scoped to session X" beyond the device-name title
-    match `ax.select_window` does. With more than one simulator session
-    active concurrently, a host-AX call from one session's `observe` risks
-    resolving another session's on-screen window (or fighting over which
-    window is frontmost) — a correctness hazard a single-sim deployment never
-    hits. This is computed from the actual live session count, not a global
-    config flag a caller could get wrong or forget to set: the routing
-    decision IS the state of `session.all_sessions()` at call time.
+    Host AX binds a call to a device only through the Simulator window title,
+    and `ax.select_window` matches that title on the exact simctl device name
+    (plus OS version). Another live simulator session on a device with the
+    SAME name and OS would make the title ambiguous, so AX is skipped for that
+    case and observe uses OCR. Differently named simulators can share the
+    host safely, which is why pool simulators must have unique names.
 
-    Returns False (AX must not be attempted) when more than one
-    "simulator"-target session is currently active. True otherwise — this
-    function does not (and cannot) detect a headless `simctl boot` device;
-    that case is caught downstream by `ax.is_available()` returning False
-    (no on-screen Simulator.app process to vend a window from), which
-    `observe.observe()` treats as a normal, visible OCR fallback.
+    Sessions in other simdrive processes are seen through their UDID leases
+    (lease.py), which carry the device name and OS.
+
+    Computed from live session state at call time, not from a flag. A
+    headless `simctl boot` device is not detected here; `ax.is_available()`
+    catches it downstream and `observe.observe()` falls back to OCR.
     """
-    concurrent_sim_sessions = sum(
-        1 for other in session.all_sessions() if other.target == "simulator"
-    )
-    return concurrent_sim_sessions <= 1
+    from . import ax_routing
+    return ax_routing.allowed(s, session.all_sessions(), lease.live_holders())
 
 
 def tool_observe(arguments: dict) -> dict:
@@ -1030,6 +1069,15 @@ def tool_observe(arguments: dict) -> dict:
         # read screenshot_path from disk.
         if bool(arguments.get("include_screenshot_b64", False)):
             result["screenshot_b64"] = base64.b64encode(png_bytes).decode("ascii")
+        session.append_action(s, {
+            "action": "observe",
+            "args": {k: v for k, v in arguments.items() if k != "session_id"},
+            "screenshot_path": str(screenshot_path),
+            "annotated_path": str(annotated_path) if annotated_path else None,
+            "marks": len(emitted_marks),
+            "backend": "wda",
+            "at": _now(),
+        })
         return result
 
     obs = observe.observe(
@@ -1045,6 +1093,7 @@ def tool_observe(arguments: dict) -> dict:
         mark_limit=arguments.get("mark_limit"),
         capture_observability=bool(arguments.get("capture_observability", False)),
         device_name=s.device.name,
+        os_version=s.device.os_version,
         # The caller may narrow to OCR, never widen: `_ax_routing_allowed` is
         # a correctness constraint (AX reads whichever Simulator window is
         # frontmost), so a caller-supplied True cannot override it.
@@ -1061,6 +1110,17 @@ def tool_observe(arguments: dict) -> dict:
     if obs.marks:
         s.last_marks = [m.to_dict() for m in obs.marks]
     s.last_action_at = _now()
+    session.append_action(s, {
+        "action": "observe",
+        "args": {k: v for k, v in arguments.items() if k != "session_id"},
+        "screenshot_path": str(obs.screenshot_path),
+        "annotated_path": str(obs.annotated_path) if obs.annotated_path else None,
+        "marks": len(obs.marks),
+        "resolution_method": obs.resolution_method,
+        "degraded": obs.degraded,
+        "degraded_reason": obs.degraded_reason,
+        "at": _now(),
+    })
     return obs.to_dict()
 
 
@@ -1380,11 +1440,65 @@ def _record_act_step(s, action: str, args: dict, pre_path: Path) -> int | None:
     return step_id
 
 
+def _refuse_reveal_tap(s, arguments: dict, x: int, y: int, matched_mark) -> None:
+    """Refuse a tap on a Show/Reveal control beside a secure field.
+
+    Revealing the field puts the secret on screen as plain text, where
+    secure-field masking no longer applies. ``allow_reveal=true`` opts in.
+    """
+    if bool(arguments.get("allow_reveal", False)):
+        return
+    target = matched_mark if matched_mark is not None else redact.mark_at(s.last_marks, x, y)
+    reason = redact.reveal_guard(target, s.last_marks or [])
+    if reason:
+        raise errors.SimdriveError(
+            code="reveal_refused",
+            message=(f"Refusing to tap {_mark_attr(target, 'text')!r}: {reason}. "
+                     "Pass allow_reveal=true to tap it anyway."),
+            details={"target_text": _mark_attr(target, "text"), "reason": reason},
+        )
+
+
+def _typed_text_for_record(s, arguments: dict, text: str, focus: dict) -> tuple[str, dict]:
+    """(text to store in actions.jsonl / recordings, redaction info)."""
+    do, reason = redact.should_redact_text(bool(arguments.get("secret", False)), focus)
+    if not do:
+        return text, {"redacted": False}
+    field = (focus or {}).get("field") or {}
+    return redact.placeholder(text), {
+        "redacted": True, "reason": reason,
+        "secret_key": arguments.get("secret_key") or field.get("identifier"),
+    }
+
+
+def _check_landed_length(s, focus: dict, before_len: int, typed: int) -> dict:
+    """Read the focused field's length back through AX after typing.
+
+    ``verified`` is None when AX cannot answer (unclassified field) and False
+    when the count stays off after a short settle.
+    """
+    if focus.get("state") not in ("secure", "plain"):
+        return {"verified": None, "reason": "field not classified"}
+    expected = before_len + typed
+    landed = None
+    for attempt in range(4):
+        try:
+            f = ax.focused_text_field(s.device.name, os_version=s.device.os_version)
+        except ax.AXError as exc:
+            return {"verified": None, "reason": str(exc), "expected": expected}
+        landed = (f or {}).get("value_length") or 0
+        if landed == expected:
+            break
+        time.sleep(0.25)
+    return {"verified": landed == expected, "expected": expected, "landed": landed}
+
+
 def tool_tap(arguments: dict) -> dict:
     _entitlement_gate()
     s = session.get(arguments["session_id"])
     sw, sh = _ensure_screenshot_dims(s)
     x, y, resolved_via, matched_mark = _resolve_target_xy(s, arguments)
+    _refuse_reveal_tap(s, arguments, x, y, matched_mark)
     pre_path = s.last_screenshot_path
 
     if s.target == "device":
@@ -1404,8 +1518,15 @@ def tool_tap(arguments: dict) -> dict:
             wda = s.wda_client or _wda_client_for(s.device.udid)
             # Pass the already-resolved wda to _session_scale to avoid a second
             # _wda_client_for() call (F-006: single resolution per tap call).
-            scale = _session_scale(s, wda=wda)
-            wda.tap(float(x) / scale, float(y) / scale)
+            scale = _session_scale(s, wda=wda, strict=True)
+            if not (0 <= x < sw and 0 <= y < sh):
+                raise errors.SimdriveError(
+                    code="tap_point_unavailable",
+                    message=f"tap point ({x}, {y}) is outside the {sw}x{sh} screenshot.",
+                    details={"x": x, "y": y, "screenshot_size_pixels": [sw, sh]},
+                )
+            pt_x, pt_y = round(float(x) / scale, 2), round(float(y) / scale, 2)
+            wda.tap(pt_x, pt_y)
             s.last_action_at = _now()
         except Exception:
             # WDA tap failed — still record the step if active recording session.
@@ -1425,8 +1546,9 @@ def tool_tap(arguments: dict) -> dict:
             "ok": True,
             "pixel_x": x,
             "pixel_y": y,
-            "screen_x": 0,
-            "screen_y": 0,
+            "screen_x": pt_x,
+            "screen_y": pt_y,
+            "coordinate_space": "device_points",
             "screenshot_size_pixels": [sw, sh],
             "resolved_via": resolved_via,
         }
@@ -1457,7 +1579,15 @@ def tool_tap(arguments: dict) -> dict:
     verify_change = bool(arguments.get("verify_change", True))
     verify_pre_path = s.last_screenshot_path if verify_change else None
 
-    sx, sy = act.tap(x, y, sw, sh, udid=s.device.udid)
+    try:
+        sx, sy = act.tap(x, y, sw, sh, udid=s.device.udid)
+    except act.ActError as exc:
+        raise errors.SimdriveError(
+            code="tap_point_unavailable",
+            message=f"Tap not sent: {exc}",
+            details={"x": x, "y": y, "screenshot_size_pixels": [sw, sh],
+                     "resolved_via": resolved_via},
+        ) from exc
     s.last_action_at = _now()
     args = {"x": x, "y": y, "screenshot_w": sw, "screenshot_h": sh}
     # Persist stable_id + stable_id_loose + text alongside pixel coords so replay
@@ -1490,6 +1620,8 @@ def tool_tap(arguments: dict) -> dict:
         "pixel_y": y,
         "screen_x": sx,
         "screen_y": sy,
+        "coordinate_space": ("device_points" if act._backend() == "hid"
+                             else "mac_screen_points"),
         "screenshot_size_pixels": [sw, sh],
         "resolved_via": resolved_via,
     }
@@ -1718,13 +1850,21 @@ def tool_type_text(arguments: dict) -> dict:
         pre_path = pre_obs.screenshot_path if pre_obs else s.last_screenshot_path
         wda.type_text(text)
         s.last_action_at = _now()
+        # No host AX on a real device: the field cannot be classified, so the
+        # typed value is stored redacted (fail closed).
+        rec_text, redaction = _typed_text_for_record(
+            s, arguments, text, {"state": "unknown", "reason": "target=device"})
         step_id = None
         if pre_path:
             # F#11: persist focus context (tap_first + clear_first) alongside text so
             # replay can faithfully reproduce a tap-then-type sequence on a multi-field
             # form. Pre-fix this dropped tap_first entirely, leaving replay to rely on
             # whatever field happened to be first responder.
-            rec_args: dict = {"text": text}
+            rec_args: dict = {"text": rec_text}
+            if redaction["redacted"]:
+                rec_args["redaction"] = {"reason": redaction["reason"]}
+                if redaction.get("secret_key"):
+                    rec_args["secret_key"] = redaction["secret_key"]
             if tap_target is not None:
                 rec_args["tap_first"] = tap_target
             if clear_first:
@@ -1732,7 +1872,8 @@ def tool_type_text(arguments: dict) -> dict:
             step_id = _record_act_step(s, "type_text", rec_args, pre_path)
         session.append_action(s, {
             "action": "type_text",
-            "args": {"text": text, "tap_first": tap_target, "clear_first": clear_first},
+            "args": {"text": rec_text, "tap_first": tap_target, "clear_first": clear_first},
+            "redaction": redaction,
             "backend": "wda",
             "at": _now(),
         })
@@ -1749,6 +1890,7 @@ def tool_type_text(arguments: dict) -> dict:
             "dispatch_succeeded": True,
             "keyboard_visible": False,
             "focused_field": focused_field,
+            "redacted": redaction["redacted"],
         }
         if step_id is not None:
             resp["step_id"] = step_id
@@ -1799,9 +1941,29 @@ def tool_type_text(arguments: dict) -> dict:
     except Exception as exc:
         _log.debug("type_text.pre_observe_failed", extra={"error": str(exc)})
         pre_path = s.last_screenshot_path
-    act.type_text(text, udid=s.device.udid)
-    dispatch_succeeded = True  # type_text only reaches here if act.type_text didn't raise
-    backend_used = act._backend()  # capture which backend actually dispatched
+    focus = redact.classify_focus(s.device.udid, s.device.name, s.device.os_version,
+                                  allow_ax=_ax_routing_allowed(s))
+    if focus["state"] == "none" and bool(arguments.get("require_focus", True)):
+        # AX positively reports no focused text input: keystrokes would go
+        # nowhere, and dispatch_succeeded=true would hide that.
+        raise errors.SimdriveError(
+            code="no_keyboard_focus",
+            message=("No text field has keyboard focus, so nothing was typed. Tap the "
+                     "field first (tap_first or tap_and_wait_keyboard). Pass "
+                     "require_focus=false if the input is not an accessible text field."),
+            details={"tap_first": tap_target},
+        )
+    rec_text, redaction = _typed_text_for_record(s, arguments, text, focus)
+    before_len = ((focus.get("field") or {}).get("value_length") or 0)
+    use_paste = focus["state"] == "secure" or bool(arguments.get("secret", False))
+    if use_paste:
+        act.paste_text(text, udid=s.device.udid)
+        backend_used = "paste"
+    else:
+        act.type_text(text, udid=s.device.udid)
+        backend_used = act._backend()  # capture which backend actually dispatched
+    dispatch_succeeded = True  # only reached if the dispatch above didn't raise
+    length_check = _check_landed_length(s, focus, before_len, len(text))
     s.last_action_at = _now()
     step_id = None
     if pre_path:
@@ -1809,7 +1971,11 @@ def tool_type_text(arguments: dict) -> dict:
         # replay can faithfully reproduce a tap-then-type sequence on a multi-field
         # form. Pre-fix this dropped tap_first entirely, leaving replay to rely on
         # whatever field happened to be first responder.
-        rec_args: dict = {"text": text}
+        rec_args: dict = {"text": rec_text}
+        if redaction["redacted"]:
+            rec_args["redaction"] = {"reason": redaction["reason"]}
+            if redaction.get("secret_key"):
+                rec_args["secret_key"] = redaction["secret_key"]
         if tap_target is not None:
             rec_args["tap_first"] = tap_target
         if clear_first:
@@ -1817,7 +1983,9 @@ def tool_type_text(arguments: dict) -> dict:
         step_id = _record_act_step(s, "type_text", rec_args, pre_path)
     session.append_action(s, {
         "action": "type_text",
-        "args": {"text": text, "tap_first": tap_target, "clear_first": clear_first},
+        "args": {"text": rec_text, "tap_first": tap_target, "clear_first": clear_first},
+        "redaction": redaction,
+        "focus": focus.get("state"),
         "at": _now(),
     })
 
@@ -1866,7 +2034,18 @@ def tool_type_text(arguments: dict) -> dict:
         "dispatch_succeeded": dispatch_succeeded,
         "keyboard_visible": keyboard_visible,
         "focused_field": focused_field,
+        "redacted": redaction["redacted"],
+        "focus": focus.get("state"),
+        "length_check": length_check,
     }
+    if length_check.get("verified") is False and focus["state"] == "secure":
+        # A secure field has no autocorrect, so a short count means dropped input.
+        response["ok"] = False
+        response["error"] = {
+            "code": "typed_length_mismatch",
+            "message": (f"Expected {length_check['expected']} characters in the secure "
+                        f"field, AX reports {length_check['landed']}."),
+        }
     # b4 — disambiguate the false-negative case b3 dogfood surfaced
     # (F-B3-011). When dispatch_succeeded but the post-type observe failed to
     # find keyboard chrome, the keyboard most likely auto-collapsed on commit
@@ -2115,6 +2294,13 @@ def tool_logs(arguments: dict) -> dict:
     # Echo level/last so the agent can tell what noise floor and window produced
     # this payload — "the app logged nothing" and "we only looked at the last
     # 30 seconds of default-level records" are very different facts.
+    session.append_action(s, {
+        "action": "logs",
+        "args": {"lines": lines, "predicate": predicate,
+                 "predicate_kind": predicate_kind, "level": level, "last": last},
+        "returned_lines": len(text.splitlines()),
+        "at": _now(),
+    })
     return {
         "ok": True,
         "lines": len(text.splitlines()),
@@ -2162,6 +2348,14 @@ def tool_app_defaults(arguments: dict) -> dict:
     keys = [str(k) for k in raw_keys] if raw_keys else None
     result = prefs.read_defaults(s.device.udid, bundle_id, keys=keys)
     s.last_action_at = _now()
+    values = result.get("values") if isinstance(result, dict) else None
+    session.append_action(s, {
+        "action": "app_defaults",
+        "args": {"bundle_id": bundle_id, "keys": keys},
+        # Keys only: values read back can hold tokens.
+        "returned_keys": sorted(values) if isinstance(values, dict) else None,
+        "at": _now(),
+    })
     return {"ok": True, "bundle_id": bundle_id, **result}
 
 
@@ -2180,6 +2374,11 @@ def tool_set_app_defaults(arguments: dict) -> dict:
     except sim.SimError as exc:
         raise errors.invalid_argument("values", values, str(exc))
     s.last_action_at = _now()
+    session.append_action(s, {
+        "action": "set_app_defaults",
+        "args": {"bundle_id": bundle_id, "values": session_record.mask_secret_values(values)},
+        "at": _now(),
+    })
     return {"ok": True, "bundle_id": bundle_id, **result}
 
 
@@ -2591,6 +2790,12 @@ def tool_dismiss_sheet(arguments: dict) -> dict:
     else:
         act.swipe(x_mid, y_start, x_mid, y_end, sw, sh, 300, udid=s.device.udid)
     s.last_action_at = _now()
+    session.append_action(s, {
+        "action": "dismiss_sheet",
+        "args": {"direction": direction},
+        "resolved": {"x": x_mid, "y_start": y_start, "y_end": y_end},
+        "at": _now(),
+    })
     return {"ok": True, "direction": direction}
 
 
@@ -2728,6 +2933,7 @@ def tool_perform_accessibility_action(arguments: dict) -> dict:
             name,
             identifier=arguments.get("identifier"),
             label=arguments.get("label"),
+            os_version=s.device.os_version,
         )
     except ax.AXError as exc:
         raise errors.invalid_argument("name", name, str(exc)) from exc
@@ -2757,12 +2963,18 @@ def tool_set_text(arguments: dict) -> dict:
             str(text),
             identifier=arguments.get("identifier"),
             label=arguments.get("label"),
+            os_version=s.device.os_version,
         )
     except ax.AXError as exc:
         raise errors.invalid_argument("session_id", arguments["session_id"], str(exc)) from exc
     s.last_action_at = _now()
-    session.append_action(s, {"action": "set_text", "args": dict(arguments),
-                              "result": result, "at": _now()})
+    focus = {"state": "secure" if result.get("secure") else "plain"}
+    rec_text, redaction = _typed_text_for_record(s, arguments, str(text), focus)
+    if redaction["redacted"] and "value" in result:
+        result = {**result, "value": rec_text, "redacted": True}
+    logged_args = {**{k: v for k, v in arguments.items() if k != "text"}, "text": rec_text}
+    session.append_action(s, {"action": "set_text", "args": logged_args,
+                              "result": result, "redaction": redaction, "at": _now()})
     return result
 
 
@@ -3086,6 +3298,9 @@ _TOOLS: list[dict] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "launch_args": {"type": "array", "items": {"type": "string"}, "description": "Simulator only. Arguments passed to the app at launch (e.g. [\"-UITestMode\", \"YES\"]). Recorded in session.json."},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Simulator only. Environment variables for the app (passed as SIMCTL_CHILD_<NAME>). Recorded in session.json; values under secret-looking names are masked there."},
+                "seed": {"type": "object", "description": "Simulator only. NSUserDefaults {key: value} written into the app's preferences before launch (the app is terminated first). Every key must verify on disk or session_start fails with seed_unverified."},
                 "target": {"type": "string", "enum": ["simulator", "device"], "default": "simulator", "description": "'simulator' (default) or 'device' for a real iPhone/iPad. Real-device sessions support observe, logs, app lifecycle, and (after `simdrive bootstrap-device`) tap/swipe/type_text/press_key via WebDriverAgent."},
                 "device": {"type": "string", "description": "Device name, e.g. 'iPhone 17 Pro'. Optional if a sim is already booted. Alias: 'device_name'."},
                 "device_name": {"type": "string", "description": "Alias for 'device'. Accepted by the handler but missing from this schema until INIT-2026-641 item 4.2, so no agent could discover it."},
@@ -3098,6 +3313,28 @@ _TOOLS: list[dict] = [
             },
         },
         "handler": tool_session_start,
+    },
+    {
+        "name": "relaunch",
+        "description": (
+            "(sim only) Terminate and relaunch the session's app, optionally with new "
+            "launch_args, env, or a defaults seed applied before launch. Omitted "
+            "launch_args/env reuse the session's previous ones. Verifies the launch like "
+            "session_start, clears the cached marks (call observe next), and appends the "
+            "launch to session.json `launches`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["session_id"],
+            "properties": {
+                "session_id": {"type": "string"},
+                "launch_args": {"type": "array", "items": {"type": "string"}, "description": "Arguments for the new launch; omit to reuse the previous ones."},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment for the new launch; omit to reuse the previous one."},
+                "seed": {"type": "object", "description": "NSUserDefaults {key: value} to write before the launch."},
+                "verify_launch": {"type": "boolean", "default": True},
+            },
+        },
+        "handler": tool_relaunch,
     },
     {
         "name": "session_end",
@@ -3187,6 +3424,7 @@ _TOOLS: list[dict] = [
             "type": "object",
             "required": ["session_id"],
             "properties": {
+                "allow_reveal": {"type": "boolean", "default": False, "description": "Allow a tap on a Show/Reveal control next to a secure field. Refused by default (error `reveal_refused`) because a revealed secret is plain text on screen and is no longer masked in screenshots."},
                 "session_id": {"type": "string"},
                 "x": {"type": "integer", "description": "Pixel x (paired with y)."},
                 "y": {"type": "integer", "description": "Pixel y (paired with x)."},
@@ -3242,6 +3480,8 @@ _TOOLS: list[dict] = [
             "type": "object",
             "required": ["session_id", "text"],
             "properties": {
+                "secret": {"type": "boolean", "default": False, "description": "Store the typed value as <REDACTED:length=N> in actions.jsonl and recordings. Applied automatically when the focused field is a secure field or cannot be classified."},
+                "secret_key": {"type": "string", "description": "Name for a redacted value; replay fills it from SIMDRIVE_REPLAY_SECRET_<KEY>. Defaults to the field's accessibility identifier, else DEFAULT."},
                 "session_id": {"type": "string"},
                 "text": {"type": "string", "description": "Text to set into the field."},
                 "identifier": {"type": "string", "description": "Optional accessibilityIdentifier of the target field."},
@@ -3289,6 +3529,7 @@ _TOOLS: list[dict] = [
             "type": "object",
             "required": ["session_id"],
             "properties": {
+                "allow_reveal": {"type": "boolean", "default": False, "description": "Allow a tap on a Show/Reveal control next to a secure field. Refused by default (error `reveal_refused`) because a revealed secret is plain text on screen and is no longer masked in screenshots."},
                 "session_id": {"type": "string"},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
@@ -3341,12 +3582,21 @@ _TOOLS: list[dict] = [
             "carries a `post_state` key with a fresh compact marks array (capped at 20), "
             "screen_changed, ssim_delta, and screenshot_path, reusing the same post-type "
             "observation keyboard_visible is derived from. Pass verify_change=false to "
-            "skip it."
+            "skip it. Secret redaction is on by default: when the focused field is "
+            "secure, cannot be classified, or secret=true, the value is stored as "
+            "<REDACTED:length=N> and the response says redacted=true. A secure (or "
+            "secret=true) value is pasted rather than keyed, and the pasteboard is "
+            "cleared afterwards. `length_check` reports the character count AX reads "
+            "back; a short count in a secure field returns ok=false with "
+            "`typed_length_mismatch`."
         ),
         "inputSchema": {
             "type": "object",
             "required": ["session_id", "text"],
             "properties": {
+                "require_focus": {"type": "boolean", "default": True, "description": "Simulator path. Default true: when host AX reports that no text field has focus, return error `no_keyboard_focus` before sending anything. Pass false for inputs that are not accessible text fields."},
+                "secret": {"type": "boolean", "default": False, "description": "Store the typed value as <REDACTED:length=N> in actions.jsonl and recordings. Applied automatically when the focused field is a secure field or cannot be classified."},
+                "secret_key": {"type": "string", "description": "Name for a redacted value; replay fills it from SIMDRIVE_REPLAY_SECRET_<KEY>. Defaults to the field's accessibility identifier, else DEFAULT."},
                 "session_id": {"type": "string"},
                 "text": {"type": "string"},
                 "tap_first": {"type": "object", "description": "Optional focus target: {x,y}, {mark}, or {text}."},
@@ -4098,6 +4348,20 @@ def _check_quota_for_call(name: str, arguments: dict) -> None:
     check_local_quota(name, s)
 
 
+def _attach_record_status(arguments: dict, result) -> None:
+    """Add ``session_record`` to *result* when this session's record has new
+    write failures (actions.jsonl or session.json). session_end reports its own."""
+    if not isinstance(result, dict) or "session_record" in result:
+        return
+    sid = arguments.get("session_id")
+    s = session._SESSIONS.get(sid) if sid else None
+    if s is None:
+        return
+    status = session.take_record_status(s)
+    if status:
+        result["session_record"] = status
+
+
 def call_tool(name: str, arguments: dict) -> dict:
     """Sync tool dispatcher — for non-MCP callers (CLI smokes, direct test calls).
 
@@ -4113,6 +4377,7 @@ def call_tool(name: str, arguments: dict) -> dict:
                 )
             _check_quota_for_call(name, arguments or {})
             result = handler(arguments or {})
+            _attach_record_status(arguments or {}, result)
             # F#1 — inject `_simdrive_warning` + `_simdrive_action` and
             # schedule a re-exec when the running server is stale relative
             # to the on-disk wheel. The handler's response still ships
@@ -4138,6 +4403,7 @@ async def call_tool_async(name: str, arguments: dict) -> dict:
                 result = await handler(arguments or {})
             else:
                 result = handler(arguments or {})
+            _attach_record_status(arguments or {}, result)
             _maybe_handle_drift(result)
             return result
     raise ValueError(f"unknown tool: {name}")

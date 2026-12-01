@@ -15,6 +15,120 @@
 
 ## [Unreleased]
 
+## [1.0.0b15] — 2026-11-30
+
+Upgrade note: pool simulators must have unique names, and only one simdrive
+process can hold a simulator at a time (`udid_leased`). Secret redaction is on
+by default; recordings with typed secrets need `SIMDRIVE_REPLAY_SECRET_<KEY>`
+at replay. New tool: `relaunch` (42 tools).
+
+### Added: one simdrive session per simulator across processes
+
+- `session_start` takes a lease file `~/.simdrive/locks/<UDID>.lock` (pid, pid
+  start time, session id, device name and OS) before it boots or launches
+  anything, and fails with `udid_leased` while another live simdrive process
+  holds it. A lease whose process has exited, or whose pid now belongs to a
+  different process, is taken over. `session_end` releases it.
+- When the harness simulator pool has a live lock on the UDID, only the
+  session that claimed it (same `CLAUDE_CODE_SESSION_ID` or
+  `HARNESS_SESSION_ID`, or a descendant of the claiming process) may start a
+  session; others get `udid_held_by_harness`. With no session id to compare,
+  the start is allowed and `harness_lock.status` says `unverified`.
+- The accessibility routing check now counts sessions in other simdrive
+  processes through their leases.
+
+### Fixed: a tap that cannot be placed is an error
+
+- `tap` returns `tap_point_unavailable` instead of `ok: true` when its point
+  cannot be computed: a point off the screenshot, a device screen size that
+  cannot be read or is zero, no usable Simulator window, or (real devices) a
+  pixel-to-point scale WDA cannot report. Replay taps fail the same way.
+- `tap` now reports the point it actually sent in `screen_x`/`screen_y`, with
+  `coordinate_space` (`device_points` or `mac_screen_points`), instead of
+  `(0, 0)`.
+- On real devices, `swipe` and the other gestures still fall back to scale
+  1.0 when WDA cannot report the window size; `tap` no longer does.
+
+### Added: launch arguments, environment, defaults seed, and `relaunch`
+
+- `session_start` takes `launch_args` (array), `env` (object; passed to the app
+  as `SIMCTL_CHILD_<NAME>`) and `seed` (NSUserDefaults written before launch,
+  every key verified on disk, else `seed_unverified` and no launch).
+  Simulator only.
+- New tool `relaunch`: terminates and relaunches the session's app, with new
+  `launch_args`/`env`/`seed` or the previous ones, verifies the launch and
+  clears cached marks.
+- Each launch is appended to `launches` in `session.json` with its pid,
+  arguments, environment (secret-looking names masked), seed and launch
+  verification.
+
+### Changed: type_text checks its own result
+
+- When host accessibility reports that no text field has focus, `type_text`
+  returns `no_keyboard_focus` before sending anything, instead of
+  `dispatch_succeeded: true`. `require_focus=false` turns the check off.
+- A value for a secure field (or any `secret=true` value) is pasted with
+  Cmd-V instead of keyed one character at a time, and the simulator pasteboard
+  is cleared afterwards, also when the paste fails.
+- `length_check` reports the character count accessibility reads back from the
+  field. A short count in a secure field returns `ok: false` with
+  `typed_length_mismatch`; in a plain field it is reported only, because
+  autocorrect can change the length.
+
+### Added: secret redaction, on by default
+
+- Every simulator screenshot is captured to a private temporary folder, secure
+  text fields are painted black, and only then is the PNG written to the
+  session or recording. When host accessibility cannot classify the screen,
+  OCR bullet runs are masked instead and the `redaction` block in `observe`
+  says so.
+- A value typed into a secure field, typed with `secret=true`, or typed into a
+  field that cannot be classified is stored as `<REDACTED:length=N>` in
+  `actions.jsonl` and in recordings. Replay fills it from
+  `SIMDRIVE_REPLAY_SECRET_<KEY>` and fails when that is not set.
+- A tap on a Show/Reveal control next to a secure field is refused with
+  `reveal_refused` unless `allow_reveal=true`.
+- `SIMDRIVE_DISABLE_REDACTION=1` turns redaction off and prints a warning.
+
+### Added: a complete session record
+
+- `session_start` writes `session.json` in the session folder: UDID, device,
+  OS, bundle id, launch arguments and environment, the launch-verification
+  result, the simdrive version and git commit, the sha256 of the installed app
+  executable and of `<App>.debug.dylib` when present, and the start time. The
+  response includes its path as `session_json`. `session_end` adds `ended_at`.
+- `actions.jsonl` now also gets rows for `observe`, `logs`, `app_defaults`
+  (keys only), `set_app_defaults` (values under secret-looking keys masked),
+  `dismiss_sheet` and `session_end`.
+- A failed write to `actions.jsonl` or `session.json` is no longer ignored.
+  The next response for that session carries
+  `session_record: {degraded: true, errors: [...]}`.
+
+### Fixed: accessibility reads the right simulator when several are booted
+
+- Host accessibility now binds to a simulator by its exact device name and OS
+  version. Two booted simulators of the same model and OS work side by side
+  when their names differ; pool simulators must have unique names (see
+  README, "Several simulators on one Mac").
+- When two booted simulators share a name and OS, accessibility calls refuse
+  with an ambiguity error instead of reading or acting on whichever window
+  came first, and `observe` falls back to OCR.
+- `pyobjc-framework-ApplicationServices` is now a declared dependency. A
+  fresh `pip install simdrive` did not include it, so host accessibility was
+  unavailable and `observe` used OCR only.
+- `observe` keeps accessibility marks when other sessions drive differently
+  named simulators. Before, any second simulator session switched every
+  session to OCR.
+
+### Fixed: taps and typing work with Xcode 27
+
+- Xcode 27 moved SimulatorKit into `Contents/SharedFrameworks`. The bundled
+  input helper linked it from the old folder, so it failed to start and every
+  tap, key and button press on a simulator failed. The helper now loads
+  SimulatorKit at runtime from either location.
+- The helper now uses the Xcode chosen by `DEVELOPER_DIR` or `xcode-select`
+  instead of always using `/Applications/Xcode.app`.
+
 ### Fixed: replay reports a mid-run crash as a crash
 
 - A crash partway through a replay now halts with `crash_detected`, even
@@ -50,6 +164,13 @@
   the result lists, for each string, the nearest text read, its similarity
   and recognizer confidence, and the screenshot of every read. The
   `simdrive replay` CLI prints the same evidence.
+
+### Security: dependency updates
+
+- Pillow 13.0.0 (was 12.3.0), mcp 1.30.0 (was 1.28.1; includes the fix for
+  CVE-2026-59951), certifi 2026.11.20 and dnspython 2.9.2. The Pillow and mcp
+  minimum versions are raised so a fresh install cannot resolve the older
+  releases.
 
 ## [1.0.0b14] — 2026-09-20
 

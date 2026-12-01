@@ -537,6 +537,7 @@ def sample_screenshots(udid: str, out_dir: Path, duration_ms: int,
     interval = 1.0 / max(1, fps)
     paths: list[Path] = []
     times: list[float] = []
+    fallback_regions: list | None = None
     start = time.time()
     deadline = start + duration_ms / 1000.0
     i = 0
@@ -545,7 +546,14 @@ def sample_screenshots(udid: str, out_dir: Path, duration_ms: int,
         # post-call stamp would report ~1s of latency as elapsed frame time.
         taken_at = (time.time() - start) * 1000.0
         dest = out_dir / f"f_{i:05d}.png"
-        sim.screenshot(udid, dest)
+        from . import redact
+        meta = redact.capture_screenshot(udid, dest, screenshot_fn=sim.screenshot,
+                                         fixed_regions=fallback_regions)
+        meta.pop("_ocr_marks", None)
+        if fallback_regions is None and meta.get("enabled") and not meta.get("classified_by_ax"):
+            # Without AX, OCR every frame would cut the sample rate; reuse the
+            # first frame's regions for the rest of this short capture.
+            fallback_regions = meta.get("detected_regions") or []
         paths.append(dest)
         times.append(taken_at)
         i += 1

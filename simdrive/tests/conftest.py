@@ -108,6 +108,17 @@ def _session_license(request: pytest.FixtureRequest):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_leases(tmp_path_factory, monkeypatch):
+    """UDID leases and the harness pool lock dir point at empty per-test
+    folders, so no test reads or writes the real ~/.simdrive/locks or the
+    harness's sim-locks."""
+    base = tmp_path_factory.mktemp("leases")
+    monkeypatch.setenv("SIMDRIVE_LOCK_DIR", str(base / "simdrive"))
+    monkeypatch.setenv("SIMDRIVE_HARNESS_LOCK_DIR", str(base / "harness"))
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _clear_module_caches():
     """Reset module-level caches between tests so a value computed in one
     test (often against a mock UDID like 'TESTUDID') can't leak into the

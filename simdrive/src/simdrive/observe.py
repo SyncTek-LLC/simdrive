@@ -78,6 +78,9 @@ class Observation:
     resolution_method: str = "ocr"
     degraded: bool = False
     degraded_reason: str | None = None
+    # Secret redaction metadata for the screenshot (see redact.py). None for
+    # the device path, which does not mask yet.
+    redaction: dict | None = None
 
     def to_dict(self) -> dict:
         if self.compact:
@@ -106,6 +109,8 @@ class Observation:
         }
         if self.degraded_reason:
             payload["degraded_reason"] = self.degraded_reason
+        if self.redaction is not None:
+            payload["redaction"] = self.redaction
         if self.capture_observability:
             # One entry per *returned* mark, ordered to align with `marks[i]`.
             # Audit finding #10: agents debugging "why is this low-confidence?"
@@ -198,6 +203,7 @@ def observe(
     mark_limit: int | None = None,
     capture_observability: bool = False,
     device_name: str | None = None,
+    os_version: str | None = None,
     allow_ax: bool = True,
 ) -> Observation:
     """Capture a screenshot + measure it; optionally annotate with SoM marks; optionally tail logs.
@@ -243,11 +249,17 @@ def observe(
     _t_start = time.time()
     ts = int(_t_start * 1000)
     raw_path = out_dir / f"observe-{ts}.png"
+    redaction_meta: dict | None = None
     if target == "device":
         from . import device  # avoid import cost when not used
         device.screenshot(udid, raw_path)
     else:
-        sim.screenshot(udid, raw_path)
+        from . import redact
+        # Secure fields are masked before the PNG reaches out_dir; OCR below
+        # therefore never reads their glyphs either.
+        redaction_meta = redact.capture_screenshot(
+            udid, raw_path, device_name=device_name, os_version=os_version,
+            allow_ax=allow_ax, screenshot_fn=sim.screenshot)
     with Image.open(raw_path) as im:
         w, h = im.size
 
@@ -262,7 +274,8 @@ def observe(
     # F#7 (b5): always detect marks so text targeting works regardless of annotate flag.
     # When annotate=True, also draw the SoM overlay and set annotated_path.
     # When annotate=False, skip drawing — marks are still returned, annotated_path stays None.
-    marks = som.detect_marks(raw_path)
+    reused = redaction_meta.pop("_ocr_marks", None) if redaction_meta else None
+    marks = reused if reused is not None else som.detect_marks(raw_path)
 
     resolution_method = "ocr"
     degraded = False
@@ -285,7 +298,8 @@ def observe(
             degraded_reason = "ax_unavailable"
         else:
             try:
-                ax_result = ax.observe_pixel_elements(device_name, w, h)
+                ax_result = ax.observe_pixel_elements(
+                    device_name, w, h, os_version=os_version)
                 ocr_only_count = len(marks)
                 marks = som.merge_ax_and_ocr(
                     marks, ax_result["elements"], screen_size=(w, h),
@@ -389,6 +403,7 @@ def observe(
         resolution_method=resolution_method,
         degraded=degraded,
         degraded_reason=degraded_reason,
+        redaction=redaction_meta,
     )
 
     # Persist a sidecar JSON next to the screenshot so anyone reading the

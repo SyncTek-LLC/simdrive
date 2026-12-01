@@ -183,10 +183,10 @@ _WINDOW = FE(role="AXWindow", frame={"x": 482.0, "y": 38.0, "width": 485.0, "hei
 
 def test_observe_pixel_elements_success_first_try(monkeypatch):
     _patch_ax(monkeypatch)
-    monkeypatch.setattr(ax, "select_window", lambda device_name, auto_raise=False: _WINDOW)
+    monkeypatch.setattr(ax, "select_window", lambda device_name, **kw: _WINDOW)
     monkeypatch.setattr(ax, "_resolve_content_group", lambda window: _GROUP)
     raise_calls = []
-    monkeypatch.setattr(ax, "raise_window", lambda d: raise_calls.append(d) or True)
+    monkeypatch.setattr(ax, "raise_window", lambda d, *a, **kw: raise_calls.append(d) or True)
 
     result = ax.observe_pixel_elements("iPhone 17 Pro Max", 1320, 2868)
 
@@ -205,7 +205,7 @@ def test_observe_pixel_elements_reactivates_after_empty_window(monkeypatch):
     _patch_ax(monkeypatch)
     calls = {"n": 0}
 
-    def fake_select(device_name, auto_raise=False):
+    def fake_select(device_name, auto_raise=False, **kw):
         calls["n"] += 1
         if calls["n"] == 1:
             raise ax.AXError("No on-screen Simulator window")
@@ -214,7 +214,7 @@ def test_observe_pixel_elements_reactivates_after_empty_window(monkeypatch):
     raise_calls = []
     monkeypatch.setattr(ax, "select_window", fake_select)
     monkeypatch.setattr(ax, "_resolve_content_group", lambda window: _GROUP)
-    monkeypatch.setattr(ax, "raise_window", lambda d: raise_calls.append(d) or True)
+    monkeypatch.setattr(ax, "raise_window", lambda d, *a, **kw: raise_calls.append(d) or True)
     monkeypatch.setattr(ax.time, "sleep", lambda s: None)
 
     result = ax.observe_pixel_elements("iPhone 17 Pro Max", 1320, 2868, reactivate_retries=1)
@@ -232,12 +232,12 @@ def test_observe_pixel_elements_raises_after_retry_budget_exhausted(monkeypatch)
     """
     _patch_ax(monkeypatch)
 
-    def always_fails(device_name, auto_raise=False):
+    def always_fails(device_name, auto_raise=False, **kw):
         raise ax.AXError("No on-screen Simulator window")
 
     raise_calls = []
     monkeypatch.setattr(ax, "select_window", always_fails)
-    monkeypatch.setattr(ax, "raise_window", lambda d: raise_calls.append(d) or True)
+    monkeypatch.setattr(ax, "raise_window", lambda d, *a, **kw: raise_calls.append(d) or True)
     monkeypatch.setattr(ax.time, "sleep", lambda s: None)
 
     with pytest.raises(ax.AXError):
@@ -261,9 +261,9 @@ def test_observe_pixel_elements_retries_on_empty_content_group(monkeypatch):
         return empty_group if resolve_calls["n"] == 1 else _GROUP
 
     raise_calls = []
-    monkeypatch.setattr(ax, "select_window", lambda d, auto_raise=False: _WINDOW)
+    monkeypatch.setattr(ax, "select_window", lambda d, **kw: _WINDOW)
     monkeypatch.setattr(ax, "_resolve_content_group", fake_resolve)
-    monkeypatch.setattr(ax, "raise_window", lambda d: raise_calls.append(d) or True)
+    monkeypatch.setattr(ax, "raise_window", lambda d, *a, **kw: raise_calls.append(d) or True)
     monkeypatch.setattr(ax.time, "sleep", lambda s: None)
 
     result = ax.observe_pixel_elements("iPhone 17 Pro Max", 1320, 2868, reactivate_retries=1)

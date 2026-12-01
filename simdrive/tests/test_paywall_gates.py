@@ -23,7 +23,7 @@ import pytest
 # The full canonical 32-tool registry — sourced from server._TOOLS at runtime.
 # A test below pins this count so adding/removing tools without updating the
 # gate is caught immediately.
-EXPECTED_TOOL_COUNT = 41  # +5: app_defaults, set_app_defaults, capture_motion, detect_flicker, liveness_probe
+EXPECTED_TOOL_COUNT = 42  # +5: app_defaults, set_app_defaults, capture_motion, detect_flicker, liveness_probe; +1 relaunch
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +97,7 @@ class TestToolRegistryShape:
 # to MCP clients. The list below mirrors ``simdrive.server._TOOLS`` exactly.
 GATED_TOOLS: list[str] = [
     "session_start",
+    "relaunch",
     "session_end",
     "session_status",
     "observe",

@@ -78,7 +78,8 @@ def test_tap_hid_path_dispatches_via_hid(monkeypatch):
          patch("simdrive.hid_inject.device_size_points", return_value=(393.0, 852.0, 3.0)), \
          patch("simdrive.hid_inject.tap") as mock_tap:
         out = act.tap(100, 200, 1206, 2622, udid="UDID-X")
-    assert out == (0, 0)  # HID path returns (0, 0)
+    # The dispatched device point, not a (0, 0) placeholder.
+    assert out == (round(100 / 1206 * 393.0, 2), round(200 / 2622 * 852.0, 2))
     assert mock_tap.called
     act._DEVICE_GEOM_CACHE.clear()
 

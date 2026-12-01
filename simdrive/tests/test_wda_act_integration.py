@@ -89,7 +89,11 @@ def _mock_wda_client() -> MagicMock:
 def test_tool_tap_device_routes_to_wda(tmp_path):
     """tool_tap with target=device must call WdaClient.tap and return ok=True."""
     s = _make_device_session(tmp_path)
+    # A tap must land on the screenshot it was computed from, and the
+    # device scale must be measurable (tap no longer guesses 1.0).
+    s.last_screenshot_w, s.last_screenshot_h = 1320, 2868
     mock_client = _mock_wda_client()
+    mock_client.window_size_points.return_value = (440, 956)
 
     registry_entry = {
         "host": "localhost", "port": 8100,
@@ -119,7 +123,11 @@ def test_tool_tap_device_routes_to_wda(tmp_path):
 def test_tool_tap_device_return_shape_matches_simulator(tmp_path):
     """Device tap must return the same fields as the simulator path."""
     s = _make_device_session(tmp_path)
+    # A tap must land on the screenshot it was computed from, and the
+    # device scale must be measurable (tap no longer guesses 1.0).
+    s.last_screenshot_w, s.last_screenshot_h = 1320, 2868
     mock_client = _mock_wda_client()
+    mock_client.window_size_points.return_value = (440, 956)
     registry_entry = {"host": "localhost", "port": 8100}
 
     with patch("simdrive.wda.registry.load", return_value=registry_entry), \

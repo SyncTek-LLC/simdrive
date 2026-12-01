@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -25,9 +26,11 @@ class Device:
         return self.state == "Booted"
 
 
-def _simctl(*args: str, timeout: float = 30.0, capture: bool = True) -> subprocess.CompletedProcess:
+def _simctl(*args: str, timeout: float = 30.0, capture: bool = True,
+            env: Optional[dict] = None) -> subprocess.CompletedProcess:
     cmd = ["xcrun", "simctl", *args]
-    return subprocess.run(cmd, capture_output=capture, text=True, timeout=timeout, check=False)
+    return subprocess.run(cmd, capture_output=capture, text=True, timeout=timeout,
+                          check=False, env=env)
 
 
 def list_devices() -> list[Device]:
@@ -166,9 +169,25 @@ def screenshot(udid: str, dest_path: Path) -> Path:
     return dest_path
 
 
-def launch_app(udid: str, bundle_id: str) -> int:
-    """Launch an installed app; returns the launched PID."""
-    res = _simctl("launch", udid, bundle_id, timeout=15.0)
+def launch_app(udid: str, bundle_id: str, args: Optional[list] = None,
+               env: Optional[dict] = None, terminate_running: bool = False) -> int:
+    """Launch an installed app; returns the launched PID.
+
+    *args* are passed to the app as launch arguments. *env* reaches the app
+    through simctl's ``SIMCTL_CHILD_<NAME>`` convention. *terminate_running*
+    stops a running instance first, so the new arguments take effect.
+    """
+    argv = ["launch"]
+    if terminate_running:
+        argv.append("--terminate-running-process")
+    argv += [udid, bundle_id, *[str(a) for a in (args or [])]]
+    child_env = None
+    if env:
+        child_env = dict(os.environ)
+        for k, v in env.items():
+            child_env[f"SIMCTL_CHILD_{k}"] = str(v)
+    res = (_simctl(*argv, timeout=15.0, env=child_env) if child_env
+           else _simctl(*argv, timeout=15.0))
     if res.returncode != 0:
         raise SimError(f"simctl launch {bundle_id} failed: {res.stderr.strip()}")
     # stdout looks like "com.example.App: 12345"
@@ -200,6 +219,20 @@ def set_pasteboard(udid: str, text: str) -> None:
     )
     if res.returncode != 0:
         raise SimError(f"simctl pbcopy failed: {res.stderr.strip()}")
+
+
+def get_pasteboard(udid: str) -> str:
+    """Read the simulator's pasteboard as UTF-8 text."""
+    res = subprocess.run(["xcrun", "simctl", "pbpaste", udid],
+                         capture_output=True, text=True, timeout=5.0)
+    if res.returncode != 0:
+        raise SimError(f"simctl pbpaste failed: {res.stderr.strip()}")
+    return res.stdout
+
+
+def clear_pasteboard(udid: str) -> None:
+    """Replace the simulator's pasteboard contents with an empty string."""
+    set_pasteboard(udid, "")
 
 
 # ── log capture ─────────────────────────────────────────────────────────────

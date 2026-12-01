@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from . import errors, sim
+from . import errors, lease, sim
 from .sim import Device, SimError
 
 
@@ -42,6 +42,16 @@ class Session:
     # tool surface lifts these into the session_start response so the agent
     # sees the failure on the first roundtrip instead of after multiple taps.
     launch_verification: Optional[dict] = None
+    # Failures to write actions.jsonl / session.json. A record that silently
+    # misses rows reads as a complete one, so each failure is kept here and
+    # reported to the caller on the next tool response.
+    record_errors: list = field(default_factory=list)
+    record_errors_reported: int = 0
+    # What the app was launched with; `relaunch` reuses these unless told otherwise.
+    launch_args: list = field(default_factory=list)
+    launch_env: dict = field(default_factory=dict)
+    # Harness pool lock decision at session_start (lease.check_harness_lock).
+    harness_lock: Optional[dict] = None
 
 
 def _workroot() -> Path:
@@ -49,21 +59,114 @@ def _workroot() -> Path:
     return Path(base)
 
 
-def append_action(s: "Session", record: dict) -> None:
+def append_action(s: "Session", record: dict) -> bool:
     """Append an action entry to the session's actions.jsonl audit log.
 
     One JSON object per line. Records every act-tool call (with args, resolved
     target, screenshot paths, timestamp) so a session directory is a complete
     artifact — no need to call record_start to capture a flow.
+
+    A write failure does not fail the tool, but it is not dropped either: it
+    is added to ``s.record_errors`` and the next tool response for this session
+    carries ``session_record.degraded = true``. Returns False on failure.
     """
     import json as _json
     log_path = s.workdir / "actions.jsonl"
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a") as f:
-            f.write(_json.dumps(record) + "\n")
-    except Exception:
-        pass  # never fail the act tool because of audit logging
+            f.write(_json.dumps(record, default=str) + "\n")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        note_record_error(s, record.get("action"), f"{type(exc).__name__}: {exc}")
+        return False
+
+
+def note_record_error(s: "Session", what, error: str) -> None:
+    s.record_errors.append({"at": time.time(), "what": what, "error": error})
+
+
+def take_record_status(s: "Session") -> Optional[dict]:
+    """Errors not yet reported to a caller, as a ``session_record`` block.
+
+    Returns None when every row so far was written.
+    """
+    new = s.record_errors[s.record_errors_reported:]
+    if not new:
+        return None
+    s.record_errors_reported = len(s.record_errors)
+    return {
+        "degraded": True,
+        "errors": new,
+        "total_errors": len(s.record_errors),
+        "workdir": str(s.workdir),
+    }
+
+
+def _write_start_record(s: "Session", launch: Optional[dict] = None, **kw) -> None:
+    from . import session_record
+    rec = session_record.build_start_record(s, **kw)
+    if launch:
+        rec["launches"].append(launch)
+    err = session_record.write(s, rec)
+    if err:
+        note_record_error(s, "session.json", err)
+
+
+def validate_launch_inputs(launch_args, launch_env, seed) -> tuple[list, dict, Optional[dict]]:
+    """Check the shapes session_start/relaunch accept; raise invalid_argument."""
+    if launch_args is not None and (not isinstance(launch_args, list)
+                                    or not all(isinstance(a, (str, int, float)) for a in launch_args)):
+        raise errors.invalid_argument("launch_args", launch_args, "must be an array of strings")
+    if launch_env is not None and (not isinstance(launch_env, dict)
+                                   or not all(isinstance(k, str) for k in launch_env)):
+        raise errors.invalid_argument("env", launch_env, "must be an object of NAME: value")
+    if seed is not None and (not isinstance(seed, dict) or not seed):
+        raise errors.invalid_argument("seed", seed, "must be a non-empty object of defaults")
+    return ([str(a) for a in (launch_args or [])],
+            {k: str(v) for k, v in (launch_env or {}).items()}, seed)
+
+
+def apply_seed(udid: str, bundle_id: str, seed: dict) -> dict:
+    """Write *seed* into the app's defaults before launch; every key must verify."""
+    from . import prefs
+    try:
+        sim.terminate_app(udid, bundle_id)
+    except Exception:  # noqa: BLE001 — not running is fine
+        pass
+    result = prefs.write_defaults(udid, bundle_id, seed)
+    if result.get("unverified"):
+        raise errors.SimdriveError(
+            code="seed_unverified",
+            message=(f"defaults seed keys {result['unverified']} could not be confirmed "
+                     f"in {bundle_id}'s preferences; the app was not launched."),
+            details={"unverified": result["unverified"]},
+        )
+    return {"keys": sorted(str(k) for k in seed), "verified": sorted(result.get("verified") or [])}
+
+
+def launch_entry(launch_args: list, launch_env: dict, seed_result: Optional[dict],
+                 seed: Optional[dict], pid: Optional[int], verify: Optional[dict],
+                 at: float, kind: str) -> dict:
+    from . import session_record
+    return {
+        "kind": kind,
+        "at": at,
+        "pid": pid,
+        "launch_args": list(launch_args),
+        "launch_env": session_record.mask_secret_values(dict(launch_env)),
+        "defaults_seed": (None if seed is None else
+                          {"values": session_record.mask_secret_values(seed), **(seed_result or {})}),
+        "verify_launch": verify,
+    }
+
+
+def _verify_summary(app_bundle_id, verify_launch: bool, result: Optional[dict]) -> dict:
+    if not app_bundle_id or not verify_launch:
+        return {"performed": False}
+    if result is None:
+        return {"performed": True, "reached_foreground": True}
+    return {"performed": True, "reached_foreground": False, **result}
 
 
 # F#2 — launch-verification settle parameters.
@@ -117,6 +220,9 @@ def start(
     app_bundle_id: Optional[str] = None,
     target: str = "simulator",
     verify_launch: bool = True,
+    launch_args: Optional[list] = None,
+    launch_env: Optional[dict] = None,
+    seed: Optional[dict] = None,
 ) -> Session:
     """Find or boot a sim/device, start a session.
 
@@ -138,6 +244,13 @@ def start(
     verification-unavailable warning rather than mis-declaring a crash.
     Pass False to keep the legacy fire-and-forget behaviour.
     """
+    launch_args, launch_env, seed = validate_launch_inputs(launch_args, launch_env, seed)
+    if target == "device" and (launch_args or launch_env or seed):
+        raise errors.invalid_argument(
+            "target", target, "launch_args, env and seed are simulator-only")
+    if (launch_args or launch_env or seed) and not app_bundle_id:
+        raise errors.invalid_argument(
+            "app_bundle_id", None, "launch_args, env and seed need app_bundle_id")
     if target == "device":
         return _start_device(
             udid=udid,
@@ -158,6 +271,22 @@ def start(
         if not d:
             raise errors.no_device({"any_booted": True})
 
+    # Take the cross-process lease before booting or launching anything, so a
+    # second agent cannot relaunch an app another agent is driving.
+    sid = secrets.token_urlsafe(8)
+    harness_lock = lease.check_harness_lock(d.udid)
+    lease.acquire(d.udid, sid, device_name=d.name, os_version=d.os_version)
+    try:
+        s = _start_simulator(d, sid, app_bundle_id, verify_launch,
+                             launch_args, launch_env, seed, harness_lock)
+    except BaseException:
+        lease.release(d.udid, sid)
+        raise
+    return s
+
+
+def _start_simulator(d: Device, sid: str, app_bundle_id, verify_launch: bool,
+                     launch_args: list, launch_env: dict, seed, harness_lock) -> Session:
     if not d.is_booted:
         sim.boot(d.udid)
         # Refresh state
@@ -165,14 +294,19 @@ def start(
         if refreshed:
             d = refreshed
 
+    seed_result = apply_seed(d.udid, app_bundle_id, seed) if seed else None
     launch_ts = time.time()
+    pid = None
     if app_bundle_id:
         try:
-            sim.launch_app(d.udid, app_bundle_id)
+            if launch_args or launch_env:
+                pid = sim.launch_app(d.udid, app_bundle_id, args=launch_args,
+                                     env=launch_env, terminate_running=True)
+            else:
+                pid = sim.launch_app(d.udid, app_bundle_id)
         except SimError as exc:
             raise SimError(f"sim booted but launch_app({app_bundle_id}) failed: {exc}")
 
-    sid = secrets.token_urlsafe(8)
     workdir = _workroot() / "sessions" / sid
     workdir.mkdir(parents=True, exist_ok=True)
     s = Session(
@@ -181,6 +315,9 @@ def start(
         workdir=workdir,
         app_bundle_id=app_bundle_id,
         target="simulator",
+        launch_args=launch_args,
+        launch_env=launch_env,
+        harness_lock={k: v for k, v in (harness_lock or {}).items() if k != "lock"},
     )
 
     # F#2 — verify the launched app actually reached foreground. Without
@@ -193,8 +330,64 @@ def start(
             s.state = result["state"]
             s.launch_verification = result  # type: ignore[attr-defined]
 
+    launch = None
+    if app_bundle_id:
+        launch = launch_entry(launch_args, launch_env, seed_result, seed, pid,
+                              _verify_summary(app_bundle_id, verify_launch,
+                                              s.launch_verification),
+                              launch_ts, "session_start")
+    _write_start_record(s, launch=launch, verify_launch=verify_launch,
+                        launch_args=launch_args, launch_env=launch_env,
+                        seed=launch["defaults_seed"] if launch else None)
     _SESSIONS[sid] = s
     return s
+
+
+def relaunch(s: Session, launch_args: Optional[list] = None,
+             launch_env: Optional[dict] = None, seed: Optional[dict] = None,
+             verify_launch: bool = True) -> dict:
+    """Terminate and relaunch the session's app, optionally with new launch
+    arguments, environment or a defaults seed; record it in session.json.
+
+    Arguments or environment left as None reuse the session's last ones.
+    """
+    if s.target != "simulator":
+        raise errors.invalid_argument("session_id", s.session_id, "relaunch is simulator-only")
+    if not s.app_bundle_id:
+        raise errors.invalid_argument("session_id", s.session_id,
+                                      "the session has no app_bundle_id to relaunch")
+    new_args, new_env, seed = validate_launch_inputs(launch_args, launch_env, seed)
+    args = new_args if launch_args is not None else list(s.launch_args)
+    env = new_env if launch_env is not None else dict(s.launch_env)
+    seed_result = apply_seed(s.device.udid, s.app_bundle_id, seed) if seed else None
+    ts = time.time()
+    pid = sim.launch_app(s.device.udid, s.app_bundle_id, args=args, env=env,
+                         terminate_running=True)
+    result = _verify_launch(s.device.udid, s.app_bundle_id, ts) if verify_launch else None
+    s.launch_args, s.launch_env = args, env
+    s.state = result["state"] if result else "active"
+    s.launch_verification = result
+    # The screen is a different one now; drop cached geometry and marks.
+    s.last_marks = []
+    s.last_screenshot_path = None
+    s.last_screenshot_w = s.last_screenshot_h = 0
+    entry = launch_entry(args, env, seed_result, seed, pid,
+                         _verify_summary(s.app_bundle_id, verify_launch, result), ts, "relaunch")
+    from . import session_record
+    rec = session_record.read(s)
+    if rec is None:
+        note_record_error(s, "session.json", f"cannot read {session_record.path_for(s)}")
+    else:
+        rec.setdefault("launches", []).append(entry)
+        err = session_record.write(s, rec)
+        if err:
+            note_record_error(s, "session.json", err)
+    append_action(s, {"action": "relaunch", "args": {k: v for k, v in entry.items()
+                                                      if k not in ("at", "kind")},
+                      "at": time.time()})
+    return {"pid": pid, "state": s.state, "verify_launch": entry["verify_launch"],
+            "launch_args": args, "launch_env": entry["launch_env"],
+            "defaults_seed": entry["defaults_seed"]}
 
 
 def _verify_launch(udid: str, bundle_id: str, launch_ts: float) -> Optional[dict]:
@@ -390,6 +583,7 @@ def _start_device(
             s.state = result["state"]
             s.launch_verification = result  # type: ignore[attr-defined]
 
+    _write_start_record(s, verify_launch=verify_launch)
     _SESSIONS[sid] = s
     return s
 
@@ -476,15 +670,26 @@ def get(session_id: str) -> Session:
     return s
 
 
-def end(session_id: str, terminate_app: bool = True) -> None:
+def end(session_id: str, terminate_app: bool = True) -> Optional[Session]:
+    """End a session; returns it (or None when unknown) so the caller can
+    report its record status."""
     s = _SESSIONS.pop(session_id, None)
     if not s:
-        return
+        return None
+    if s.target == "simulator":
+        lease.release(s.device.udid, s.session_id)
+    append_action(s, {"action": "session_end", "args": {"terminate_app": terminate_app},
+                      "at": time.time()})
+    from . import session_record
+    err = session_record.update(s, ended_at=time.time())
+    if err:
+        note_record_error(s, "session.json", err)
     if terminate_app and s.app_bundle_id:
         try:
             sim.terminate_app(s.device.udid, s.app_bundle_id)
         except Exception:
             pass
+    return s
 
 
 def all_sessions() -> list[Session]:
