@@ -34,6 +34,27 @@ def available() -> bool:
     return p is not None and os.access(str(p), os.X_OK)
 
 
+def probe() -> tuple[bool, str]:
+    """Load SimulatorKit through the helper (`--simkit-path`).
+
+    Returns (ok, detail). detail is the SimulatorKit path on success, else the
+    helper's error text. Never raises.
+    """
+    bp = _binary_path()
+    if not bp:
+        return False, "simdrive-input binary missing"
+    try:
+        res = subprocess.run(
+            [str(bp), "--simkit-path"], capture_output=True, text=True, timeout=10.0
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"simdrive-input could not run: {exc}"
+    if res.returncode != 0:
+        msg = (res.stderr.strip() or res.stdout.strip() or "no output")[:300]
+        return False, f"simdrive-input cannot load SimulatorKit (rc={res.returncode}): {msg}"
+    return True, res.stdout.strip()
+
+
 def _run(args: list[str], timeout: float = 5.0) -> None:
     bp = _binary_path()
     if not bp:

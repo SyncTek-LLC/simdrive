@@ -127,10 +127,15 @@ def doctor() -> dict:
     # 4. native HID helper presence (the bundled simdrive-input binary)
     hid_ok = hid_inject.available()
     bin_path = hid_inject._binary_path()
+    if not hid_ok:
+        hid_detail = str(bin_path) if bin_path else "simdrive-input binary missing"
+    else:
+        # ATL-515: presence is not enough; the helper must load SimulatorKit.
+        hid_ok, hid_detail = hid_inject.probe()
     checks.append({
         "name": "hid_helper",
         "ok": hid_ok,
-        "detail": str(bin_path) if bin_path else "simdrive-input binary missing",
+        "detail": hid_detail,
     })
 
     return {"ok": all(c["ok"] for c in checks), "checks": checks}

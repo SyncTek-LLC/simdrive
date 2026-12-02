@@ -1456,6 +1456,7 @@ def test_doctor_reports_checks(monkeypatch):
     monkeypatch.setattr(diagnostics, "_run", fake_run)
     monkeypatch.setattr(hid_inject, "available", lambda: True)
     monkeypatch.setattr(hid_inject, "_binary_path", lambda: Path("/fake/simdrive-input"))
+    monkeypatch.setattr(hid_inject, "probe", lambda: (True, "/X/SimulatorKit"))
 
     result = server.tool_doctor({})
     assert result["ok"] is True
@@ -2303,3 +2304,63 @@ def test_validate_replay_no_version_warning_when_versions_match(tmp_path, monkey
     assert not any("host runs" in w for w in result["warnings"]), (
         f"no skew warning expected; got {result['warnings']}"
     )
+
+
+# REF-458: Xcode 27.2 moved SimulatorKit to <Xcode>/Contents/SharedFrameworks.
+
+_XCODE_DEV = "/Applications/Xcode.app/Contents/Developer"
+
+
+def test_doctor_hid_helper_fails_on_dyld_error(monkeypatch):
+    from simdrive import diagnostics, hid_inject
+    import subprocess as _sp
+
+    def fake_run(cmd, timeout=10.0):
+        if cmd[:1] == ["xcode-select"]:
+            return _sp.CompletedProcess(cmd, 0, _XCODE_DEV, "")
+        if "runtimes" in cmd:
+            return _sp.CompletedProcess(cmd, 0, '{"runtimes": [{"name":"iOS 26.3"}]}', "")
+        if "booted" in cmd:
+            return _sp.CompletedProcess(
+                cmd, 0, '{"devices": {"r": [{"udid":"X","state":"Booted"}]}}', "")
+        return _sp.CompletedProcess(cmd, 0, "", "")
+
+    def helper_run(cmd, *args, **kwargs):
+        return _sp.CompletedProcess(
+            cmd, 134, "",
+            "dyld: Library not loaded: @rpath/SimulatorKit.framework/Versions/A/SimulatorKit")
+
+    monkeypatch.setattr(diagnostics, "_run", fake_run)
+    monkeypatch.setattr(hid_inject, "available", lambda: True)
+    monkeypatch.setattr(hid_inject, "_binary_path", lambda: Path("/fake/simdrive-input"))
+    monkeypatch.setattr(hid_inject.subprocess, "run", helper_run)
+
+    result = diagnostics.doctor()
+    check = next(c for c in result["checks"] if c["name"] == "hid_helper")
+    assert check["ok"] is False
+    assert "Library not loaded" in check["detail"]
+    assert result["ok"] is False
+
+
+def test_doctor_hid_helper_green_when_simkit_loads(monkeypatch):
+    from simdrive import diagnostics, hid_inject
+    import subprocess as _sp
+
+    def fake_run(cmd, timeout=10.0):
+        if "runtimes" in cmd:
+            return _sp.CompletedProcess(cmd, 0, '{"runtimes": [{"name":"iOS 26.3"}]}', "")
+        if "booted" in cmd:
+            return _sp.CompletedProcess(
+                cmd, 0, '{"devices": {"r": [{"udid":"X","state":"Booted"}]}}', "")
+        return _sp.CompletedProcess(cmd, 0, _XCODE_DEV, "")
+
+    monkeypatch.setattr(diagnostics, "_run", fake_run)
+    monkeypatch.setattr(hid_inject, "available", lambda: True)
+    monkeypatch.setattr(hid_inject, "_binary_path", lambda: Path("/fake/simdrive-input"))
+    monkeypatch.setattr(
+        hid_inject.subprocess, "run",
+        lambda cmd, *a, **k: _sp.CompletedProcess(cmd, 0, "/X/SimulatorKit\n", ""))
+
+    check = next(c for c in diagnostics.doctor()["checks"] if c["name"] == "hid_helper")
+    assert check["ok"] is True
+    assert "SimulatorKit" in check["detail"]
