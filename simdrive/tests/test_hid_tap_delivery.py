@@ -1,0 +1,53 @@
+"""A tap the helper did not deliver must fail, never count as executed.
+
+The native helper sends HID messages fire-and-forget. A NULL touch message or
+an error in the send completion only reached stderr, and the helper still
+exited 0, so `hid_inject.tap` returned normally and replay marked the step
+"executed" although the app never saw a touch. These tests drive
+`hid_inject` against a stand-in helper; no simulator is needed.
+"""
+from __future__ import annotations
+
+import stat
+from pathlib import Path
+
+import pytest
+
+from simdrive import hid_inject
+
+UDID = "00000000-0000-0000-0000-000000000000"
+
+
+def _fake_helper(tmp_path: Path, monkeypatch, stderr: str, rc: int) -> Path:
+    script = tmp_path / "simdrive-input"
+    script.write_text(f"#!/bin/sh\nprintf '%s\\n' '{stderr}' >&2\nexit {rc}\n")
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(hid_inject, "_binary_path", lambda: script)
+    return script
+
+
+@pytest.mark.parametrize("stderr", [
+    "send error: Error Domain=SimulatorKit Code=1 \"device not ready\"",
+    "null message",
+])
+def test_tap_with_undelivered_message_raises_even_on_rc_0(tmp_path, monkeypatch, stderr):
+    _fake_helper(tmp_path, monkeypatch, stderr, rc=0)
+    with pytest.raises(RuntimeError, match="not delivered"):
+        hid_inject.tap(UDID, 100.0, 200.0)
+
+
+def test_type_text_with_send_error_raises_even_on_rc_0(tmp_path, monkeypatch):
+    _fake_helper(tmp_path, monkeypatch, "send error: Error Domain=x Code=2", rc=0)
+    with pytest.raises(RuntimeError, match="not delivered"):
+        hid_inject.type_text(UDID, "abc")
+
+
+def test_tap_with_clean_stderr_and_rc_0_succeeds(tmp_path, monkeypatch):
+    _fake_helper(tmp_path, monkeypatch, "", rc=0)
+    hid_inject.tap(UDID, 100.0, 200.0)
+
+
+def test_tap_with_nonzero_rc_raises_with_helper_text(tmp_path, monkeypatch):
+    _fake_helper(tmp_path, monkeypatch, "send timeout: 1 of 2 messages not completed", rc=14)
+    with pytest.raises(RuntimeError, match="rc=14.*send timeout"):
+        hid_inject.tap(UDID, 100.0, 200.0)
