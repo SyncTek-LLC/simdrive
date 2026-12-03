@@ -47,6 +47,23 @@ def test_tap_with_clean_stderr_and_rc_0_succeeds(tmp_path, monkeypatch):
     hid_inject.tap(UDID, 100.0, 200.0)
 
 
+def test_helper_timeout_raises_with_partial_stderr(tmp_path, monkeypatch):
+    """A helper that hangs must fail with what it printed before the kill, so
+    a CI log shows the stage where the time went."""
+    script = tmp_path / "simdrive-input"
+    # exec: the kill must reach sleep itself, or its open pipe blocks the read.
+    script.write_text(
+        "#!/bin/sh\nprintf '%s\\n' 'simdrive-input 0.001 stage=load ok' >&2\nexec sleep 5\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(hid_inject, "_binary_path", lambda: script)
+    with pytest.raises(Exception) as excinfo:
+        hid_inject._run([UDID, "tap", "1.00", "2.00"], timeout=0.5)
+    assert isinstance(excinfo.value, RuntimeError), repr(excinfo.value)
+    assert "timed out after 0.5 s" in str(excinfo.value)
+    assert "stage=load ok" in str(excinfo.value)
+
+
 def test_tap_with_nonzero_rc_raises_with_helper_text(tmp_path, monkeypatch):
     _fake_helper(tmp_path, monkeypatch, "send timeout: 1 of 2 messages not completed", rc=14)
     with pytest.raises(RuntimeError, match="rc=14.*send timeout"):
