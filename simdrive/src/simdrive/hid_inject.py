@@ -55,6 +55,11 @@ def probe() -> tuple[bool, str]:
     return True, res.stdout.strip()
 
 
+# stderr lines the helper prints when a HID message never reached the device.
+# A helper built before it exited non-zero on these still exits 0 here.
+_UNDELIVERED_MARKERS = ("send error:", "null message", "send timeout:")
+
+
 def _run(args: list[str], timeout: float = 5.0) -> None:
     bp = _binary_path()
     if not bp:
@@ -64,6 +69,10 @@ def _run(args: list[str], timeout: float = 5.0) -> None:
         raise RuntimeError(
             f"simdrive-input {args[1]} failed (rc={res.returncode}): "
             f"{res.stderr.strip() or res.stdout.strip()}"
+        )
+    if any(m in res.stderr for m in _UNDELIVERED_MARKERS):
+        raise RuntimeError(
+            f"simdrive-input {args[1]} not delivered to the device: {res.stderr.strip()[:300]}"
         )
 
 

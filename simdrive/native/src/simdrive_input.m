@@ -212,25 +212,41 @@ static dispatch_semaphore_t pendingSema(void) {
 }
 
 static int gPendingCount = 0;
+// Set when a message was never built or its send completed with an error.
+// main() exits non-zero on it: a caller must never count an undelivered
+// event as done.
+static int gSendFailed = 0;
+
+#define EXIT_SEND_FAILED 13
+#define EXIT_SEND_TIMEOUT 14
 
 static void sendBlocking(SimDeviceLegacyHIDClient *client, IndigoMessage *msg) {
   // Despite the name, this is now a fire-and-forget send — we just track a
   // pending counter so the caller can drain at the end before the process exits.
-  if (!msg) { fprintf(stderr, "null message\n"); return; }
+  if (!msg) { fprintf(stderr, "null message\n"); __sync_fetch_and_add(&gSendFailed, 1); return; }
   __sync_fetch_and_add(&gPendingCount, 1);
   [client sendWithMessage:msg freeWhenDone:YES completionQueue:sendQueue()
               completion:^(NSError *e) {
-                if (e) fprintf(stderr, "send error: %s\n", [[e description] UTF8String]);
+                if (e) {
+                  fprintf(stderr, "send error: %s\n", [[e description] UTF8String]);
+                  __sync_fetch_and_add(&gSendFailed, 1);
+                }
                 if (__sync_sub_and_fetch(&gPendingCount, 1) == 0) {
                   dispatch_semaphore_signal(pendingSema());
                 }
               }];
 }
 
-static void waitForAllSends(int timeout_ms) {
-  // Spin briefly for any pending sends to drain.
-  if (gPendingCount == 0) return;
-  dispatch_semaphore_wait(pendingSema(), dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC));
+// Returns 0 when every send completed, else the number still pending.
+// Loops: an earlier batch that drained to 0 (e.g. the touch-down before the
+// 60 ms gap of a tap) leaves a signal on the semaphore that must not end the
+// wait for later sends.
+static int waitForAllSends(int timeout_ms) {
+  dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
+  while (__sync_fetch_and_add(&gPendingCount, 0) != 0) {
+    if (dispatch_semaphore_wait(pendingSema(), deadline) != 0) break;
+  }
+  return __sync_fetch_and_add(&gPendingCount, 0);
 }
 
 static int doTap(SimDeviceLegacyHIDClient *client, SimDevice *device,
@@ -293,13 +309,17 @@ int main(int argc, const char *argv[]) {
     const char *cmd = argv[2];
     if (strcmp(cmd, "tap") == 0 && argc == 5) {
       double x = atof(argv[3]), y = atof(argv[4]);
-      doTap(client, device, x, y, DIRECTION_DOWN);
+      int rc = doTap(client, device, x, y, DIRECTION_DOWN);
+      if (rc != 0) return rc;
       usleep(60 * 1000);
-      doTap(client, device, x, y, DIRECTION_UP);
+      rc = doTap(client, device, x, y, DIRECTION_UP);
+      if (rc != 0) { waitForAllSends(2000); return rc; }
     } else if (strcmp(cmd, "down") == 0 && argc == 5) {
-      doTap(client, device, atof(argv[3]), atof(argv[4]), DIRECTION_DOWN);
+      int rc = doTap(client, device, atof(argv[3]), atof(argv[4]), DIRECTION_DOWN);
+      if (rc != 0) return rc;
     } else if (strcmp(cmd, "up") == 0 && argc == 5) {
-      doTap(client, device, atof(argv[3]), atof(argv[4]), DIRECTION_UP);
+      int rc = doTap(client, device, atof(argv[3]), atof(argv[4]), DIRECTION_UP);
+      if (rc != 0) return rc;
     } else if (strcmp(cmd, "button") == 0 && argc == 4) {
       int src = parseButton(argv[3]);
       if (src < 0) { fprintf(stderr, "unknown button %s\n", argv[3]); return 8; }
@@ -428,8 +448,14 @@ int main(int argc, const char *argv[]) {
     } else {
       usage(); return 9;
     }
-    // Drain pending sends so we don't exit before they're delivered.
-    waitForAllSends(2000);
+    // Drain pending sends so we don't exit before they're delivered, and
+    // report any event that did not reach the device.
+    int pending = waitForAllSends(2000);
+    if (pending != 0) {
+      fprintf(stderr, "send timeout: %d message(s) not completed within 2000 ms\n", pending);
+      return EXIT_SEND_TIMEOUT;
+    }
+    if (__sync_fetch_and_add(&gSendFailed, 0) != 0) return EXIT_SEND_FAILED;
   }
   return 0;
 }
