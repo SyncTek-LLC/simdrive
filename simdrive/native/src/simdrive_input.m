@@ -27,6 +27,20 @@
 #import <mach/mach.h>
 #import <mach/mach_time.h>
 #import "Indigo.h"
+#import <time.h>
+
+// Stage trace on stderr: one line per stage with seconds since start, so a
+// caller that kills a slow helper still has a record of where the time went.
+// Format: "simdrive-input <sec> stage=<name> <ok|fail>". Not used by
+// --simkit-path (doctor shows that stderr only on failure).
+static struct timespec gStart;
+static void stage(const char *name, int ok) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  double sec = (double)(now.tv_sec - gStart.tv_sec) + (now.tv_nsec - gStart.tv_nsec) / 1e9;
+  fprintf(stderr, "simdrive-input %.3f stage=%s %s\n", sec, name, ok ? "ok" : "fail");
+  fflush(stderr);
+}
 
 // Forward-declare CoreSimulator + SimulatorKit interfaces we use.
 @interface SimServiceContext : NSObject
@@ -74,6 +88,13 @@ static MessageForButtonFn gMessageForButton;
 static NSString *resolveDeveloperDir(void) {
   NSString *dir = nil;
   const char *env = getenv("DEVELOPER_DIR");
+  if (env && *env && env[0] != '/') {
+    // A relative dir would make dlopen resolve SimulatorKit against the cwd.
+    // Drop it from our environment too: xcode-select -p echoes DEVELOPER_DIR.
+    fprintf(stderr, "ignoring DEVELOPER_DIR=%s: not an absolute path\n", env);
+    unsetenv("DEVELOPER_DIR");
+    env = NULL;
+  }
   if (env && *env) {
     dir = [NSString stringWithUTF8String:env];
   } else {
@@ -92,7 +113,7 @@ static NSString *resolveDeveloperDir(void) {
       }
     }
   }
-  if (dir.length == 0) dir = @"/Applications/Xcode.app/Contents/Developer";
+  if (dir.length == 0 || ![dir isAbsolutePath]) dir = @"/Applications/Xcode.app/Contents/Developer";
   NSString *nested = [dir stringByAppendingPathComponent:@"Contents/Developer"];
   BOOL isDir = NO;
   if ([[NSFileManager defaultManager] fileExistsAtPath:nested isDirectory:&isDir] && isDir) {
@@ -212,26 +233,103 @@ static dispatch_semaphore_t pendingSema(void) {
 }
 
 static int gPendingCount = 0;
+// Set when a message was never built or its send completed with an error.
+// main() exits non-zero on it: a caller must never count an undelivered
+// event as done.
+static int gSendFailed = 0;
+
+#define EXIT_SEND_FAILED 13
+#define EXIT_SEND_TIMEOUT 14
 
 static void sendBlocking(SimDeviceLegacyHIDClient *client, IndigoMessage *msg) {
   // Despite the name, this is now a fire-and-forget send — we just track a
   // pending counter so the caller can drain at the end before the process exits.
-  if (!msg) { fprintf(stderr, "null message\n"); return; }
+  if (!msg) { fprintf(stderr, "null message\n"); __sync_fetch_and_add(&gSendFailed, 1); return; }
   __sync_fetch_and_add(&gPendingCount, 1);
   [client sendWithMessage:msg freeWhenDone:YES completionQueue:sendQueue()
               completion:^(NSError *e) {
-                if (e) fprintf(stderr, "send error: %s\n", [[e description] UTF8String]);
+                if (e) {
+                  fprintf(stderr, "send error: %s\n", [[e description] UTF8String]);
+                  __sync_fetch_and_add(&gSendFailed, 1);
+                }
                 if (__sync_sub_and_fetch(&gPendingCount, 1) == 0) {
                   dispatch_semaphore_signal(pendingSema());
                 }
               }];
 }
 
-static void waitForAllSends(int timeout_ms) {
-  // Spin briefly for any pending sends to drain.
-  if (gPendingCount == 0) return;
-  dispatch_semaphore_wait(pendingSema(), dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC));
+// Returns 0 when every send completed, else the number still pending.
+// Loops: an earlier batch that drained to 0 (e.g. the touch-down before the
+// 60 ms gap of a tap) leaves a signal on the semaphore that must not end the
+// wait for later sends.
+static int waitForAllSends(int timeout_ms) {
+  dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
+  while (__sync_fetch_and_add(&gPendingCount, 0) != 0) {
+    if (dispatch_semaphore_wait(pendingSema(), deadline) != 0) break;
+  }
+  return __sync_fetch_and_add(&gPendingCount, 0);
 }
+
+// Drain pending sends so we don't exit before they're delivered, and report
+// any event that did not reach the device. Returns the process exit code.
+static int finishSends(void) {
+  stage("send", __sync_fetch_and_add(&gSendFailed, 0) == 0);
+  int pending = waitForAllSends(2000);
+  stage("drain", pending == 0);
+  if (pending != 0) {
+    fprintf(stderr, "send timeout: %d message(s) not completed within 2000 ms\n", pending);
+    stage("exit", 0);
+    return EXIT_SEND_TIMEOUT;
+  }
+  if (__sync_fetch_and_add(&gSendFailed, 0) != 0) { stage("exit", 0); return EXIT_SEND_FAILED; }
+  // A hang after this line (no further output, process not ended) is in
+  // teardown: autorelease drain / HID client release at exit.
+  stage("exit", 1);
+  return 0;
+}
+
+#ifdef SIMDRIVE_INPUT_SELFTEST
+// Test-only build (tests/test_native_exit_paths.py compiles it with
+// -DSIMDRIVE_INPUT_SELFTEST; the shipped binary has none of this). A stand-in
+// HID client drives sendBlocking + finishSends through each exit path
+// without a simulator.
+@interface SelftestHIDClient : NSObject
+@property (nonatomic, copy) NSString *mode;
+@property (nonatomic) int sent;
+@end
+
+@implementation SelftestHIDClient
+- (void)sendWithMessage:(IndigoMessage *)message
+           freeWhenDone:(BOOL)freeWhenDone
+        completionQueue:(dispatch_queue_t)queue
+             completion:(void (^)(NSError *))completion {
+  if (freeWhenDone) free(message);
+  int n = ++self.sent;
+  if ([self.mode isEqualToString:@"never"]) return;
+  NSError *e = [self.mode isEqualToString:@"error"]
+    ? [NSError errorWithDomain:@"selftest" code:1 userInfo:@{NSLocalizedDescriptionKey:@"refused"}]
+    : nil;
+  // "slowup": the touch-down completes at once (its signal is left on the
+  // semaphore); the touch-up completes 300 ms later.
+  int64_t delay = ([self.mode isEqualToString:@"slowup"] && n == 2) ? 300 * NSEC_PER_MSEC : 0;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), queue, ^{ completion(e); });
+}
+@end
+
+static int runSelftest(const char *mode) {
+  clock_gettime(CLOCK_MONOTONIC, &gStart);
+  SelftestHIDClient *client = [[SelftestHIDClient alloc] init];
+  client.mode = [NSString stringWithUTF8String:mode];
+  if (strcmp(mode, "null") == 0) {
+    sendBlocking((SimDeviceLegacyHIDClient *)client, NULL);
+  } else {
+    sendBlocking((SimDeviceLegacyHIDClient *)client, calloc(1, sizeof(IndigoMessage)));
+    usleep(60 * 1000);
+    sendBlocking((SimDeviceLegacyHIDClient *)client, calloc(1, sizeof(IndigoMessage)));
+  }
+  return finishSends();
+}
+#endif
 
 static int doTap(SimDeviceLegacyHIDClient *client, SimDevice *device,
                  double xPoints, double yPoints, int direction) {
@@ -271,21 +369,28 @@ static void usage(void) {
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
+#ifdef SIMDRIVE_INPUT_SELFTEST
+    if (argc == 3 && strcmp(argv[1], "--selftest") == 0) return runSelftest(argv[2]);
+#endif
     if (argc == 2 && strcmp(argv[1], "--simkit-path") == 0) {
       if (loadFrameworks() != 0) return 5;
       printf("%s\n", gSimulatorKitPath.fileSystemRepresentation);
       return 0;
     }
     if (argc < 3) { usage(); return 1; }
+    clock_gettime(CLOCK_MONOTONIC, &gStart);
     NSError *err = nil;
-    if (loadFrameworks() != 0) return 5;
+    if (loadFrameworks() != 0) { stage("load", 0); return 5; }
+    stage("load", 1);
 
     NSString *udid = [NSString stringWithUTF8String:argv[1]];
     SimDevice *device = findDevice(udid, &err);
+    stage("device", device != nil);
     if (!device) {
       fprintf(stderr, "no device for udid %s: %s\n", argv[1], err.description.UTF8String); return 6;
     }
     SimDeviceLegacyHIDClient *client = makeHIDClient(device, &err);
+    stage("client", client != nil);
     if (!client) {
       fprintf(stderr, "client init failed: %s\n", err.description.UTF8String); return 7;
     }
@@ -293,13 +398,17 @@ int main(int argc, const char *argv[]) {
     const char *cmd = argv[2];
     if (strcmp(cmd, "tap") == 0 && argc == 5) {
       double x = atof(argv[3]), y = atof(argv[4]);
-      doTap(client, device, x, y, DIRECTION_DOWN);
+      int rc = doTap(client, device, x, y, DIRECTION_DOWN);
+      if (rc != 0) return rc;
       usleep(60 * 1000);
-      doTap(client, device, x, y, DIRECTION_UP);
+      rc = doTap(client, device, x, y, DIRECTION_UP);
+      if (rc != 0) { waitForAllSends(2000); return rc; }
     } else if (strcmp(cmd, "down") == 0 && argc == 5) {
-      doTap(client, device, atof(argv[3]), atof(argv[4]), DIRECTION_DOWN);
+      int rc = doTap(client, device, atof(argv[3]), atof(argv[4]), DIRECTION_DOWN);
+      if (rc != 0) return rc;
     } else if (strcmp(cmd, "up") == 0 && argc == 5) {
-      doTap(client, device, atof(argv[3]), atof(argv[4]), DIRECTION_UP);
+      int rc = doTap(client, device, atof(argv[3]), atof(argv[4]), DIRECTION_UP);
+      if (rc != 0) return rc;
     } else if (strcmp(cmd, "button") == 0 && argc == 4) {
       int src = parseButton(argv[3]);
       if (src < 0) { fprintf(stderr, "unknown button %s\n", argv[3]); return 8; }
@@ -428,8 +537,8 @@ int main(int argc, const char *argv[]) {
     } else {
       usage(); return 9;
     }
-    // Drain pending sends so we don't exit before they're delivered.
-    waitForAllSends(2000);
+    int rc = finishSends();
+    if (rc != 0) return rc;
   }
   return 0;
 }

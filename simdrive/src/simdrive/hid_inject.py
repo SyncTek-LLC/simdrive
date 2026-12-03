@@ -34,15 +34,56 @@ def available() -> bool:
     return p is not None and os.access(str(p), os.X_OK)
 
 
+def probe() -> tuple[bool, str]:
+    """Load SimulatorKit through the helper (`--simkit-path`).
+
+    Returns (ok, detail). detail is the SimulatorKit path on success, else the
+    helper's error text. Never raises.
+    """
+    bp = _binary_path()
+    if not bp:
+        return False, "simdrive-input binary missing"
+    try:
+        res = subprocess.run(
+            [str(bp), "--simkit-path"], capture_output=True, text=True, timeout=10.0
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"simdrive-input could not run: {exc}"
+    if res.returncode != 0:
+        msg = (res.stderr.strip() or res.stdout.strip() or "no output")[:300]
+        return False, f"simdrive-input cannot load SimulatorKit (rc={res.returncode}): {msg}"
+    return True, res.stdout.strip()
+
+
+# stderr lines the helper prints when a HID message never reached the device.
+# A helper built before it exited non-zero on these still exits 0 here.
+_UNDELIVERED_MARKERS = ("send error:", "null message", "send timeout:")
+
+
 def _run(args: list[str], timeout: float = 5.0) -> None:
     bp = _binary_path()
     if not bp:
         raise RuntimeError("simdrive-input binary not found in package")
-    res = subprocess.run([str(bp), *args], capture_output=True, text=True, timeout=timeout)
+    try:
+        res = subprocess.run([str(bp), *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # Keep what the helper printed before the kill (its stage lines): it
+        # is the only record of where the time went. Partial output is bytes.
+        partial = exc.stderr or b""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", "replace")
+        raise RuntimeError(
+            f"simdrive-input {args[1]} timed out after {timeout:g} s; "
+            f"helper stderr: {partial.strip()[-600:] or '(none)'}"
+        ) from exc
     if res.returncode != 0:
         raise RuntimeError(
             f"simdrive-input {args[1]} failed (rc={res.returncode}): "
             f"{res.stderr.strip() or res.stdout.strip()}"
+        )
+    if any(m in res.stderr for m in _UNDELIVERED_MARKERS):
+        raise RuntimeError(
+            f"simdrive-input {args[1]} not delivered to the device: {res.stderr.strip()[-300:]}"
         )
 
 

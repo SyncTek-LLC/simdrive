@@ -126,6 +126,29 @@ def test_xcode_app_root_as_developer_dir_resolves_contents_developer(tmp_path, r
     assert res.stdout.strip() == str(tmp_path / "Xcode.app" / NEW_REL)
 
 
+def test_relative_developer_dir_is_refused(tmp_path, real_simkit):
+    """A relative DEVELOPER_DIR would load SimulatorKit from the cwd; the helper
+    must ignore it and use xcode-select instead."""
+    planted = tmp_path / "rel" / OLD_REL.relative_to("Contents/Developer")
+    planted.parent.mkdir(parents=True)
+    planted.symlink_to(real_simkit)
+    res = subprocess.run(
+        [str(BINARY), "--simkit-path"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        cwd=tmp_path,
+        env=_clean_env(DEVELOPER_DIR="rel"),
+    )
+    assert res.returncode == 0, res.stderr
+    loaded = res.stdout.strip()
+    assert loaded.startswith("/"), f"loaded a relative path: {loaded}"
+    assert not loaded.startswith("rel/")
+    assert Path(loaded).resolve() == real_simkit
+    assert "ignoring DEVELOPER_DIR=rel: not an absolute path" in res.stderr
+
+
 def test_missing_simulatorkit_names_both_paths_tried(tmp_path, real_simkit):
     dev = _fake_xcode(tmp_path, real_simkit)
     res = _run_simkit_path(dev)
