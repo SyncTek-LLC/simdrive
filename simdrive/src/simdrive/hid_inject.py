@@ -64,7 +64,18 @@ def _run(args: list[str], timeout: float = 5.0) -> None:
     bp = _binary_path()
     if not bp:
         raise RuntimeError("simdrive-input binary not found in package")
-    res = subprocess.run([str(bp), *args], capture_output=True, text=True, timeout=timeout)
+    try:
+        res = subprocess.run([str(bp), *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # Keep what the helper printed before the kill (its stage lines): it
+        # is the only record of where the time went. Partial output is bytes.
+        partial = exc.stderr or b""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", "replace")
+        raise RuntimeError(
+            f"simdrive-input {args[1]} timed out after {timeout:g} s; "
+            f"helper stderr: {partial.strip()[-600:] or '(none)'}"
+        ) from exc
     if res.returncode != 0:
         raise RuntimeError(
             f"simdrive-input {args[1]} failed (rc={res.returncode}): "

@@ -27,6 +27,20 @@
 #import <mach/mach.h>
 #import <mach/mach_time.h>
 #import "Indigo.h"
+#import <time.h>
+
+// Stage trace on stderr: one line per stage with seconds since start, so a
+// caller that kills a slow helper still has a record of where the time went.
+// Format: "simdrive-input <sec> stage=<name> <ok|fail>". Not used by
+// --simkit-path (doctor shows that stderr only on failure).
+static struct timespec gStart;
+static void stage(const char *name, int ok) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  double sec = (double)(now.tv_sec - gStart.tv_sec) + (now.tv_nsec - gStart.tv_nsec) / 1e9;
+  fprintf(stderr, "simdrive-input %.3f stage=%s %s\n", sec, name, ok ? "ok" : "fail");
+  fflush(stderr);
+}
 
 // Forward-declare CoreSimulator + SimulatorKit interfaces we use.
 @interface SimServiceContext : NSObject
@@ -293,15 +307,19 @@ int main(int argc, const char *argv[]) {
       return 0;
     }
     if (argc < 3) { usage(); return 1; }
+    clock_gettime(CLOCK_MONOTONIC, &gStart);
     NSError *err = nil;
-    if (loadFrameworks() != 0) return 5;
+    if (loadFrameworks() != 0) { stage("load", 0); return 5; }
+    stage("load", 1);
 
     NSString *udid = [NSString stringWithUTF8String:argv[1]];
     SimDevice *device = findDevice(udid, &err);
+    stage("device", device != nil);
     if (!device) {
       fprintf(stderr, "no device for udid %s: %s\n", argv[1], err.description.UTF8String); return 6;
     }
     SimDeviceLegacyHIDClient *client = makeHIDClient(device, &err);
+    stage("client", client != nil);
     if (!client) {
       fprintf(stderr, "client init failed: %s\n", err.description.UTF8String); return 7;
     }
@@ -448,14 +466,20 @@ int main(int argc, const char *argv[]) {
     } else {
       usage(); return 9;
     }
+    stage("send", __sync_fetch_and_add(&gSendFailed, 0) == 0);
     // Drain pending sends so we don't exit before they're delivered, and
     // report any event that did not reach the device.
     int pending = waitForAllSends(2000);
+    stage("drain", pending == 0);
     if (pending != 0) {
       fprintf(stderr, "send timeout: %d message(s) not completed within 2000 ms\n", pending);
+      stage("exit", 0);
       return EXIT_SEND_TIMEOUT;
     }
-    if (__sync_fetch_and_add(&gSendFailed, 0) != 0) return EXIT_SEND_FAILED;
+    if (__sync_fetch_and_add(&gSendFailed, 0) != 0) { stage("exit", 0); return EXIT_SEND_FAILED; }
+    // A hang after this line (no further output, process not ended) is in
+    // teardown: autorelease drain / HID client release at exit.
+    stage("exit", 1);
   }
   return 0;
 }
