@@ -88,6 +88,13 @@ static MessageForButtonFn gMessageForButton;
 static NSString *resolveDeveloperDir(void) {
   NSString *dir = nil;
   const char *env = getenv("DEVELOPER_DIR");
+  if (env && *env && env[0] != '/') {
+    // A relative dir would make dlopen resolve SimulatorKit against the cwd.
+    // Drop it from our environment too: xcode-select -p echoes DEVELOPER_DIR.
+    fprintf(stderr, "ignoring DEVELOPER_DIR=%s: not an absolute path\n", env);
+    unsetenv("DEVELOPER_DIR");
+    env = NULL;
+  }
   if (env && *env) {
     dir = [NSString stringWithUTF8String:env];
   } else {
@@ -106,7 +113,7 @@ static NSString *resolveDeveloperDir(void) {
       }
     }
   }
-  if (dir.length == 0) dir = @"/Applications/Xcode.app/Contents/Developer";
+  if (dir.length == 0 || ![dir isAbsolutePath]) dir = @"/Applications/Xcode.app/Contents/Developer";
   NSString *nested = [dir stringByAppendingPathComponent:@"Contents/Developer"];
   BOOL isDir = NO;
   if ([[NSFileManager defaultManager] fileExistsAtPath:nested isDirectory:&isDir] && isDir) {
@@ -263,6 +270,67 @@ static int waitForAllSends(int timeout_ms) {
   return __sync_fetch_and_add(&gPendingCount, 0);
 }
 
+// Drain pending sends so we don't exit before they're delivered, and report
+// any event that did not reach the device. Returns the process exit code.
+static int finishSends(void) {
+  stage("send", __sync_fetch_and_add(&gSendFailed, 0) == 0);
+  int pending = waitForAllSends(2000);
+  stage("drain", pending == 0);
+  if (pending != 0) {
+    fprintf(stderr, "send timeout: %d message(s) not completed within 2000 ms\n", pending);
+    stage("exit", 0);
+    return EXIT_SEND_TIMEOUT;
+  }
+  if (__sync_fetch_and_add(&gSendFailed, 0) != 0) { stage("exit", 0); return EXIT_SEND_FAILED; }
+  // A hang after this line (no further output, process not ended) is in
+  // teardown: autorelease drain / HID client release at exit.
+  stage("exit", 1);
+  return 0;
+}
+
+#ifdef SIMDRIVE_INPUT_SELFTEST
+// Test-only build (tests/test_native_exit_paths.py compiles it with
+// -DSIMDRIVE_INPUT_SELFTEST; the shipped binary has none of this). A stand-in
+// HID client drives sendBlocking + finishSends through each exit path
+// without a simulator.
+@interface SelftestHIDClient : NSObject
+@property (nonatomic, copy) NSString *mode;
+@property (nonatomic) int sent;
+@end
+
+@implementation SelftestHIDClient
+- (void)sendWithMessage:(IndigoMessage *)message
+           freeWhenDone:(BOOL)freeWhenDone
+        completionQueue:(dispatch_queue_t)queue
+             completion:(void (^)(NSError *))completion {
+  if (freeWhenDone) free(message);
+  int n = ++self.sent;
+  if ([self.mode isEqualToString:@"never"]) return;
+  NSError *e = [self.mode isEqualToString:@"error"]
+    ? [NSError errorWithDomain:@"selftest" code:1 userInfo:@{NSLocalizedDescriptionKey:@"refused"}]
+    : nil;
+  // "slowup": the touch-down completes at once (its signal is left on the
+  // semaphore); the touch-up completes 300 ms later.
+  int64_t delay = ([self.mode isEqualToString:@"slowup"] && n == 2) ? 300 * NSEC_PER_MSEC : 0;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), queue, ^{ completion(e); });
+}
+@end
+
+static int runSelftest(const char *mode) {
+  clock_gettime(CLOCK_MONOTONIC, &gStart);
+  SelftestHIDClient *client = [[SelftestHIDClient alloc] init];
+  client.mode = [NSString stringWithUTF8String:mode];
+  if (strcmp(mode, "null") == 0) {
+    sendBlocking((SimDeviceLegacyHIDClient *)client, NULL);
+  } else {
+    sendBlocking((SimDeviceLegacyHIDClient *)client, calloc(1, sizeof(IndigoMessage)));
+    usleep(60 * 1000);
+    sendBlocking((SimDeviceLegacyHIDClient *)client, calloc(1, sizeof(IndigoMessage)));
+  }
+  return finishSends();
+}
+#endif
+
 static int doTap(SimDeviceLegacyHIDClient *client, SimDevice *device,
                  double xPoints, double yPoints, int direction) {
   CGSize size = [[device deviceType] mainScreenSize];
@@ -301,6 +369,9 @@ static void usage(void) {
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
+#ifdef SIMDRIVE_INPUT_SELFTEST
+    if (argc == 3 && strcmp(argv[1], "--selftest") == 0) return runSelftest(argv[2]);
+#endif
     if (argc == 2 && strcmp(argv[1], "--simkit-path") == 0) {
       if (loadFrameworks() != 0) return 5;
       printf("%s\n", gSimulatorKitPath.fileSystemRepresentation);
@@ -466,20 +537,8 @@ int main(int argc, const char *argv[]) {
     } else {
       usage(); return 9;
     }
-    stage("send", __sync_fetch_and_add(&gSendFailed, 0) == 0);
-    // Drain pending sends so we don't exit before they're delivered, and
-    // report any event that did not reach the device.
-    int pending = waitForAllSends(2000);
-    stage("drain", pending == 0);
-    if (pending != 0) {
-      fprintf(stderr, "send timeout: %d message(s) not completed within 2000 ms\n", pending);
-      stage("exit", 0);
-      return EXIT_SEND_TIMEOUT;
-    }
-    if (__sync_fetch_and_add(&gSendFailed, 0) != 0) { stage("exit", 0); return EXIT_SEND_FAILED; }
-    // A hang after this line (no further output, process not ended) is in
-    // teardown: autorelease drain / HID client release at exit.
-    stage("exit", 1);
+    int rc = finishSends();
+    if (rc != 0) return rc;
   }
   return 0;
 }

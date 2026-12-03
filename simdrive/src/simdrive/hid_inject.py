@@ -83,7 +83,7 @@ def _run(args: list[str], timeout: float = 5.0) -> None:
         )
     if any(m in res.stderr for m in _UNDELIVERED_MARKERS):
         raise RuntimeError(
-            f"simdrive-input {args[1]} not delivered to the device: {res.stderr.strip()[:300]}"
+            f"simdrive-input {args[1]} not delivered to the device: {res.stderr.strip()[-300:]}"
         )
 
 
