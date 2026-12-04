@@ -227,6 +227,7 @@ class WdaClient:
 
     # Allow injection of a custom transport (used by tests).
     def _replace_transport(self, transport: httpx.BaseTransport) -> None:
+        self._transport = transport  # kept across _retarget
         self._client = httpx.Client(
             base_url=self._base,
             timeout=self._client.timeout,
@@ -276,6 +277,7 @@ class WdaClient:
             )
         history: list[dict[str, Any]] = []
         attempt = 1
+        tunnel_refreshed = False
         while True:
             try:
                 return self._send_once(
@@ -297,6 +299,14 @@ class WdaClient:
                         else "give_up",
                     }
                 )
+                if attempt >= max_attempts and not tunnel_refreshed and self._refresh_tunnel_host():
+                    # The CoreDevice tunnel address changes when the device
+                    # reconnects; the registry still named the old one, so every
+                    # retry failed with "No route to host". One more try at the
+                    # address devicectl reports now.
+                    tunnel_refreshed = True
+                    history[-1]["action"] = "tunnel_refresh"
+                    continue
                 if attempt >= max_attempts:
                     _LOG.warning(
                         "[simdrive.wda] recovery exhausted method=%s path=%s "
@@ -517,17 +527,57 @@ class WdaClient:
 
         new_host = new_entry.get("host") or new_entry.get("ip") or self._host
         new_port = int(new_entry.get("port") or self._port)
-        self._host = new_host
-        self._port = new_port
-        self._base = f"http://{new_host}:{new_port}"
-        self._window_size_cache = None  # invalidate cached window size
-        # Rebuild the httpx client to point at the new endpoint.
-        old_timeout = self._client.timeout
-        self._client.close()
-        self._client = httpx.Client(base_url=self._base, timeout=old_timeout)
+        self._retarget(new_host, new_port)
 
         # Re-open WDA session on the same bundle the caller was using.
         self.open_session(self._last_bundle_id)
+
+    def _retarget(self, host: str, port: int) -> None:
+        """Point this client at host:port, rebuilding the httpx client."""
+        self._host = host
+        self._port = port
+        self._base = f"http://{host}:{port}"
+        self._window_size_cache = None  # invalidate cached window size
+        old_timeout = self._client.timeout
+        self._client.close()
+        transport = getattr(self, "_transport", None)
+        if transport is not None:
+            self._client = httpx.Client(base_url=self._base, timeout=old_timeout, transport=transport)
+        else:
+            self._client = httpx.Client(base_url=self._base, timeout=old_timeout)
+
+    def _refresh_tunnel_host(self) -> bool:
+        """Re-read the device's CoreDevice tunnel address and switch to it.
+
+        Returns True when the address devicectl reports now differs from the
+        one in use; the client and the registry entry then name the new one.
+        False when there is no UDID, devicectl has no answer, or the address is
+        unchanged (the failure is something else, so retrying would not help).
+        """
+        if not self._udid:
+            return False
+        from . import bootstrap as _bootstrap
+        from . import registry as _registry
+        ip = _bootstrap._resolve_tunnel_ip(self._udid)
+        if not ip:
+            return False
+        new_host = _bootstrap._fmt_host(ip)
+        if new_host == self._host:
+            return False
+        _LOG.warning(
+            "[simdrive.wda] tunnel address changed udid=%s %s -> %s; retrying there",
+            self._udid, self._host, new_host,
+        )
+        try:
+            entry = _registry.load(self._udid)
+            if entry:
+                entry["host"] = new_host
+                entry["ip"] = new_host
+                _registry.save(self._udid, entry)
+        except Exception as exc:  # the retry still uses the new address
+            _LOG.warning("[simdrive.wda] could not update the registry: %s", exc)
+        self._retarget(new_host, self._port)
+        return True
 
     def _session_path(self, tail: str = "") -> str:
         if not self._session_id:
