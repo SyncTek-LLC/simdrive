@@ -119,6 +119,15 @@ def _isolate_leases(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _unknown_booted_simulators(monkeypatch):
+    """AX routing asks simctl which simulators are booted. Unit tests never
+    call simctl: by default the answer is "unknown" (None), which rules no
+    session out. A test that needs a booted set patches server._booted_udids."""
+    from simdrive import server
+    monkeypatch.setattr(server, "_booted_udids", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _clear_module_caches():
     """Reset module-level caches between tests so a value computed in one
     test (often against a mock UDID like 'TESTUDID') can't leak into the
