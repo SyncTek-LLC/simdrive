@@ -31,16 +31,19 @@
 
 // Stage trace on stderr: one line per stage with seconds since start, so a
 // caller that kills a slow helper still has a record of where the time went.
-// Format: "simdrive-input <sec> stage=<name> <ok|fail>". Not used by
+// Format: "simdrive-input <sec> stage=<name> <ok|fail>[ <extra>]". Not used by
 // --simkit-path (doctor shows that stderr only on failure).
 static struct timespec gStart;
-static void stage(const char *name, int ok) {
+// extra: optional text after ok/fail (e.g. "n=42"); NULL for none.
+static void stageWith(const char *name, int ok, const char *extra) {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
   double sec = (double)(now.tv_sec - gStart.tv_sec) + (now.tv_nsec - gStart.tv_nsec) / 1e9;
-  fprintf(stderr, "simdrive-input %.3f stage=%s %s\n", sec, name, ok ? "ok" : "fail");
+  fprintf(stderr, "simdrive-input %.3f stage=%s %s%s%s\n", sec, name, ok ? "ok" : "fail",
+          extra ? " " : "", extra ? extra : "");
   fflush(stderr);
 }
+static void stage(const char *name, int ok) { stageWith(name, ok, NULL); }
 
 // Forward-declare CoreSimulator + SimulatorKit interfaces we use.
 @interface SimServiceContext : NSObject
@@ -164,13 +167,20 @@ static int loadFrameworks(void) {
   return 0;
 }
 
+// One stage line per call (ctx, set, then "device" in main), so a slow lookup
+// names the call that took the time.
 static SimDevice *findDevice(NSString *udid, NSError **err) {
   Class CtxClass = objc_lookUpClass("SimServiceContext");
   id ctx = [CtxClass sharedServiceContextForDeveloperDir:gDeveloperDir error:err];
+  stage("ctx", ctx != nil);
   if (!ctx) return nil;
   id deviceSet = [ctx defaultDeviceSetWithError:err];
-  if (!deviceSet) return nil;
-  for (SimDevice *d in [deviceSet devices]) {
+  if (!deviceSet) { stage("set", 0); return nil; }
+  NSArray *devices = [deviceSet devices];
+  char count[32];
+  snprintf(count, sizeof count, "n=%lu", (unsigned long)devices.count);
+  stageWith("set", 1, count);
+  for (SimDevice *d in devices) {
     if ([[[d UDID] UUIDString] isEqualToString:udid]) return d;
   }
   return nil;

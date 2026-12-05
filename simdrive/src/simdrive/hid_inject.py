@@ -7,12 +7,14 @@ synthetic mouse events don't). The helper binary lives at
 """
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 
+_log = logging.getLogger(__name__)
 _BINARY_NAME = "simdrive-input"
 
 
@@ -76,6 +78,11 @@ def _run(args: list[str], timeout: float = 5.0) -> None:
             f"simdrive-input {args[1]} timed out after {timeout:g} s; "
             f"helper stderr: {partial.strip()[-600:] or '(none)'}"
         ) from exc
+    # A slow call is intermittent on loaded hosts: log the stage times of every
+    # call, so a green run also shows where the time went.
+    stages = [ln.strip() for ln in res.stderr.splitlines() if " stage=" in ln]
+    if stages:
+        _log.info("simdrive-input %s stages: %s", args[1], " | ".join(stages))
     if res.returncode != 0:
         raise RuntimeError(
             f"simdrive-input {args[1]} failed (rc={res.returncode}): "
