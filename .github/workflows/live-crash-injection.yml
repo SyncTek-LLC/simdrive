@@ -13,6 +13,8 @@ on:
     paths:
       - "simdrive/src/simdrive/recorder.py"
       - "simdrive/src/simdrive/diagnostics.py"
+      - "simdrive/src/simdrive/hid_inject.py"
+      - "simdrive/native/**"
       - "simdrive/tests/test_live_replay_crash_injection.py"
       - "TestKitApp/**"
       - "scripts/live_crash_injection.sh"
