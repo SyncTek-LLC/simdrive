@@ -291,3 +291,95 @@ def test_replay_routing_uses_the_same_rule(tmp_path):
     assert recorder._ax_routing_allowed_for_replay(s1) is True
     _sim_session(tmp_path, "ax-routing-replay-3", device_name="A")
     assert recorder._ax_routing_allowed_for_replay(s1) is False
+
+
+# ── stale sessions: a session or lease on a shut-down simulator ──────────────
+# A session left open on a simulator shut down two days earlier forced OCR for
+# every other session; AX was unavailable with no word about why. Sessions and
+# leases count only while their simulator is booted, and a blocked observe
+# names what blocked it.
+
+import json
+import os
+
+from simdrive import lease
+
+
+def _booted(monkeypatch, *udids):
+    monkeypatch.setattr(server, "_booted_udids", lambda: set(udids), raising=False)
+
+
+def test_a_session_on_a_shut_down_simulator_does_not_block_ax(tmp_path, monkeypatch):
+    s = _sim_session(tmp_path, "live")
+    _sim_session(tmp_path, "stale")           # same name and OS, simulator shut down
+    _booted(monkeypatch, "UDID-live")
+    assert server._ax_routing_allowed(s) is True
+    assert s.ax_blocker is None
+
+
+def test_a_live_same_named_session_blocks_and_is_named(tmp_path, monkeypatch):
+    s = _sim_session(tmp_path, "live")
+    _sim_session(tmp_path, "other")
+    _booted(monkeypatch, "UDID-live", "UDID-other")
+    assert server._ax_routing_allowed(s) is False
+    assert s.ax_blocker["session_id"] == "other"
+    assert s.ax_blocker["udid"] == "UDID-other"
+
+
+def _foreign_lease(udid, name="iPhone 17 Pro Max"):
+    d = lease.lock_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    # The parent of this test process stands in for another simdrive server.
+    (d / f"{udid}.lock").write_text(json.dumps({
+        "udid": udid, "pid": os.getppid(), "session_id": "foreign-1",
+        "device_name": name, "os_version": "26.3"}))
+
+
+def test_another_process_lease_on_a_shut_down_simulator_is_ignored(tmp_path, monkeypatch):
+    s = _sim_session(tmp_path, "live")
+    _foreign_lease("UDID-foreign")
+    _booted(monkeypatch, "UDID-live")
+    assert server._ax_routing_allowed(s) is True
+
+
+def test_another_process_lease_on_a_booted_simulator_blocks_and_is_named(tmp_path, monkeypatch):
+    s = _sim_session(tmp_path, "live")
+    _foreign_lease("UDID-foreign")
+    _booted(monkeypatch, "UDID-live", "UDID-foreign")
+    assert server._ax_routing_allowed(s) is False
+    assert s.ax_blocker["kind"] == "lease"
+    assert s.ax_blocker["session_id"] == "foreign-1"
+    assert s.ax_blocker["pid"] == os.getppid()
+
+
+def test_unknown_booted_state_keeps_the_old_rule(tmp_path, monkeypatch):
+    """When simctl cannot be read, no session is ruled out."""
+    s = _sim_session(tmp_path, "live")
+    _sim_session(tmp_path, "stale")
+    monkeypatch.setattr(server, "_booted_udids", lambda: None, raising=False)
+    assert server._ax_routing_allowed(s) is False
+
+
+def test_observe_reports_the_blocking_session(tmp_path, monkeypatch):
+    pngfile = _png(tmp_path / "blocked.png")
+    s = _sim_session(tmp_path, "live")
+    _sim_session(tmp_path, "other")
+    _booted(monkeypatch, "UDID-live", "UDID-other")
+    with patch("simdrive.observe.observe", side_effect=lambda u, o, **k: _fake_observation(pngfile)):
+        out = server.tool_observe({"session_id": s.session_id})
+    assert out["ax_blocked_by"]["session_id"] == "other"
+
+
+def test_observe_with_only_a_stale_session_reports_no_blocker(tmp_path, monkeypatch):
+    pngfile = _png(tmp_path / "clear.png")
+    s = _sim_session(tmp_path, "live")
+    _sim_session(tmp_path, "stale")
+    _booted(monkeypatch, "UDID-live")
+    captured = {}
+    def fake(u, o, **k):
+        captured.update(k)
+        return _fake_observation(pngfile)
+    with patch("simdrive.observe.observe", side_effect=fake):
+        out = server.tool_observe({"session_id": s.session_id})
+    assert captured["allow_ax"] is True
+    assert "ax_blocked_by" not in out

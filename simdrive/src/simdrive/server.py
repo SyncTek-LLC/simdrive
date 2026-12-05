@@ -946,7 +946,20 @@ def _ax_routing_allowed(s) -> bool:
     catches it downstream and `observe.observe()` falls back to OCR.
     """
     from . import ax_routing
-    return ax_routing.allowed(s, session.all_sessions(), lease.live_holders())
+    blocker = ax_routing.blocker(s, session.all_sessions(), lease.live_holders(), _booted_udids())
+    # Kept on the session so observe can say which session blocked AX.
+    s.ax_blocker = blocker
+    return blocker is None
+
+
+def _booted_udids():
+    """UDIDs of booted simulators, or None when simctl cannot be read (then no
+    session is ruled out for being on a shut-down simulator)."""
+    try:
+        from . import sim
+        return {d.udid for d in sim.list_devices() if d.is_booted()}
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def tool_observe(arguments: dict) -> dict:
@@ -1121,7 +1134,12 @@ def tool_observe(arguments: dict) -> dict:
         "degraded_reason": obs.degraded_reason,
         "at": _now(),
     })
-    return obs.to_dict()
+    out = obs.to_dict()
+    # When AX was skipped for another session, name it: a silent OCR fallback
+    # left agents guessing which of several open sessions was the cause.
+    if getattr(s, "ax_blocker", None):
+        out["ax_blocked_by"] = s.ax_blocker
+    return out
 
 
 _SSIM_SAMPLE_EDGE = 256
