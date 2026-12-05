@@ -127,6 +127,14 @@ def _wait_until_armed(udid: str, timeout_s: float = 60.0) -> None:
     raise AssertionError(f"TestKitApp crash injector never armed within {timeout_s:.0f}s")
 
 
+def _failure_text(result: dict) -> str:
+    """Every step with an error, in full, then the whole result. A cut of the
+    JSON hid the error of a late step (a CI run lost step 15's text)."""
+    failed = [s for s in result.get("steps", []) if s.get("error")]
+    lines = [f"step {s.get('id')} ({s.get('action')}): {s['error']}" for s in failed]
+    return "\n".join(lines + [json.dumps(result, default=str)])
+
+
 def test_real_crash_at_step_10_of_15_is_caught(udid, home):
     name = "fu071-crash-at-10"
 
@@ -145,7 +153,7 @@ def test_real_crash_at_step_10_of_15_is_caught(udid, home):
     sid = _fresh_session(udid, crash_on_tap=None)
     control = server.tool_replay({"session_id": sid, "name": name})
     server.tool_session_end({"session_id": sid})
-    assert control["ok"] is True, json.dumps(control, default=str)[:2000]
+    assert control["ok"] is True, _failure_text(control)
     assert sum(1 for s in control["steps"] if s["executed"]) == STEPS
 
     # 3. Relaunch armed to crash on the 10th tap and replay.
@@ -162,7 +170,7 @@ def test_real_crash_at_step_10_of_15_is_caught(udid, home):
         "crash_after_step", "crashes")}, default=str, indent=2))
 
     assert result["ok"] is False
-    assert result["halt_reason"] == "crash_detected", json.dumps(result, default=str)[:3000]
+    assert result["halt_reason"] == "crash_detected", _failure_text(result)
     assert result["crash_after_step"] == CRASH_AT
     assert sum(1 for s in result["steps"] if s["executed"]) == CRASH_AT
     crash = result["crashes"][0]

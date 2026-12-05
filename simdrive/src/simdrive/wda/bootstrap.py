@@ -1295,8 +1295,9 @@ def bootstrap_device(
     udid: CoreDevice pairing UUID (as shown by `xcrun devicectl list devices`).
           The hardware UDID for xcodebuild is resolved automatically via devicectl.
 
-    team_id: Apple Developer Team ID. When omitted (None), auto_detect_team_id()
-             is called first. If exactly one team is found it is used silently.
+    team_id: Apple Developer Team ID. When omitted (None), the team recorded in
+             this device's registry entry is used; with no entry,
+             auto_detect_team_id() is called. If exactly one team is found it is used silently.
              If multiple teams are detected, a clear error is raised listing them.
 
     Returns the registry dict that was persisted to ~/.simdrive/wda/<udid>.json.
@@ -1305,6 +1306,15 @@ def bootstrap_device(
     # 1. Host tools
     verify_host_tools()
     print("[simdrive] Host tools OK.", flush=True)
+
+    # 1a. A device bootstrapped before keeps its team. Auto-detection reads the
+    # keychain, which can hold another team's identity: a re-bootstrap then
+    # signed WDA for the wrong team and the build failed. --team-id still wins.
+    if team_id is None and signing_identity is None:
+        previous = registry.load(udid) or {}
+        if previous.get("team_id"):
+            team_id = previous["team_id"]
+            print(f"[simdrive] Team from the registry: {team_id} (pass --team-id to change it)", flush=True)
 
     # 1b. Auto-detect team when not explicitly supplied (a10).
     if team_id is None and signing_identity is None:

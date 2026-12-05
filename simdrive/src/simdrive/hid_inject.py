@@ -7,12 +7,14 @@ synthetic mouse events don't). The helper binary lives at
 """
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 
+_log = logging.getLogger(__name__)
 _BINARY_NAME = "simdrive-input"
 
 
@@ -60,6 +62,14 @@ def probe() -> tuple[bool, str]:
 _UNDELIVERED_MARKERS = ("send error:", "null message", "send timeout:")
 
 
+def _log_stages(command: str, stderr: str, outcome: str) -> None:
+    """Log the helper's stage lines at INFO. A slow call is intermittent on
+    loaded hosts: every call, also a killed one, shows where the time went."""
+    stages = [ln.strip() for ln in stderr.splitlines() if " stage=" in ln]
+    if stages:
+        _log.info("simdrive-input %s %s stages: %s", command, outcome, " | ".join(stages))
+
+
 def _run(args: list[str], timeout: float = 5.0) -> None:
     bp = _binary_path()
     if not bp:
@@ -72,10 +82,12 @@ def _run(args: list[str], timeout: float = 5.0) -> None:
         partial = exc.stderr or b""
         if isinstance(partial, bytes):
             partial = partial.decode("utf-8", "replace")
+        _log_stages(args[1], partial, f"timed out after {timeout:g} s;")
         raise RuntimeError(
             f"simdrive-input {args[1]} timed out after {timeout:g} s; "
             f"helper stderr: {partial.strip()[-600:] or '(none)'}"
         ) from exc
+    _log_stages(args[1], res.stderr, f"rc={res.returncode}")
     if res.returncode != 0:
         raise RuntimeError(
             f"simdrive-input {args[1]} failed (rc={res.returncode}): "
