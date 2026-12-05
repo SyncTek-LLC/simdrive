@@ -91,6 +91,29 @@ def test_helper_timeout_raises_with_partial_stderr(tmp_path, monkeypatch):
     assert "stage=load ok" in str(excinfo.value)
 
 
+def test_helper_timeout_logs_the_partial_stage_lines_at_info(tmp_path, monkeypatch, caplog):
+    """A killed helper must also leave its stage times in the job log: a
+    replay step can swallow the exception text, the log line stays."""
+    script = tmp_path / "simdrive-input"
+    script.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' 'simdrive-input 0.001 stage=load ok' >&2\n"
+        "printf '%s\\n' 'simdrive-input 0.002 stage=ctx ok' >&2\n"
+        "exec sleep 5\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(hid_inject, "_binary_path", lambda: script)
+    with caplog.at_level(logging.INFO, logger="simdrive.hid_inject"):
+        with pytest.raises(RuntimeError, match="timed out"):
+            hid_inject._run([UDID, "tap", "1.00", "2.00"], timeout=0.5)
+    msgs = [r.getMessage() for r in caplog.records
+            if r.name == "simdrive.hid_inject" and r.levelno == logging.INFO]
+    assert len(msgs) == 1, msgs
+    assert "timed out" in msgs[0]
+    assert "0.001 stage=load ok" in msgs[0]
+    assert "0.002 stage=ctx ok" in msgs[0]
+
+
 def test_tap_with_nonzero_rc_raises_with_helper_text(tmp_path, monkeypatch):
     _fake_helper(tmp_path, monkeypatch, "send timeout: 1 of 2 messages not completed", rc=14)
     with pytest.raises(RuntimeError, match="rc=14.*send timeout"):
