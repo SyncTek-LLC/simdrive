@@ -12,7 +12,8 @@ v0.2.0 through v0.5.2:
 Run with:
     pytest tests/integration/ -v -m integration
 
-Skip logic: ALL tests are skipped automatically when no simulator is booted.
+Target: the simulator named by SIMDRIVE_INTEGRATION_UDID (see _target.py);
+every test is skipped when none is named.
 No mocks. No stubs. Real simulator, real gestures, real screenshots.
 """
 
@@ -27,28 +28,15 @@ from typing import Any
 import pytest
 
 # ---------------------------------------------------------------------------
-# Skip-guard: all tests require a booted simulator
+# Target: one named simulator, never "booted"
 # ---------------------------------------------------------------------------
 
 
-def _simulator_booted() -> bool:
-    """Return True when at least one simulator reports 'Booted' state."""
-    try:
-        result = subprocess.run(
-            ["xcrun", "simctl", "list", "devices", "booted"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        return "Booted" in result.stdout
-    except Exception:
-        return False
+from tests.integration._target import SKIP_REASON, target_udid
 
+UDID = target_udid()
 
-pytestmark = pytest.mark.skipif(
-    not _simulator_booted(),
-    reason="No booted iOS Simulator — integration tests require a running sim",
-)
+pytestmark = pytest.mark.skipif(UDID is None, reason=SKIP_REASON)
 
 # Apply the integration marker to every test in this module
 pytest_plugins: list[str] = []
@@ -128,7 +116,7 @@ def capture():
     """A ScreenCapture instance targeting the booted simulator."""
     from specterqa.ios.drivers.simulator.capture import ScreenCapture
 
-    return ScreenCapture(device_id="booted", resize_width=1024)
+    return ScreenCapture(device_id=UDID, resize_width=1024)
 
 
 @pytest.fixture(scope="module")
@@ -136,7 +124,7 @@ def interaction():
     """An InteractionLayer instance targeting the booted simulator."""
     from specterqa.ios.drivers.simulator.interaction import InteractionLayer
 
-    layer = InteractionLayer(device_id="booted")
+    layer = InteractionLayer(device_id=UDID)
     # Ensure Simulator.app is front before any gesture
     subprocess.run(["open", "-a", "Simulator"], capture_output=True)
     time.sleep(1.0)
@@ -154,7 +142,7 @@ def driver():
 
     drv = SimulatorDriver(
         config={
-            "device_id": "booted",
+            "device_id": UDID,
             "bundle_id": "com.apple.Preferences",
             "enable_perf_monitoring": False,
             "enable_network_capture": False,
@@ -230,12 +218,12 @@ class TestCGEventTaps:
     def setup_method(self, method):  # noqa: ARG002
         """Launch Settings app fresh and bring Simulator to front."""
         subprocess.run(
-            ["xcrun", "simctl", "terminate", "booted", "com.apple.Preferences"],
+            ["xcrun", "simctl", "terminate", UDID, "com.apple.Preferences"],
             capture_output=True,
         )
         time.sleep(0.5)
         subprocess.run(
-            ["xcrun", "simctl", "launch", "booted", "com.apple.Preferences"],
+            ["xcrun", "simctl", "launch", UDID, "com.apple.Preferences"],
             capture_output=True,
         )
         time.sleep(2.0)
@@ -247,7 +235,7 @@ class TestCGEventTaps:
         """Helper: capture before, run gesture, settle, capture after."""
         from specterqa.ios.drivers.simulator.capture import ScreenCapture
 
-        cap = ScreenCapture(device_id="booted", resize_width=1024)
+        cap = ScreenCapture(device_id=UDID, resize_width=1024)
         before = cap.capture()
         gesture_fn(before)
         time.sleep(settle)
@@ -258,7 +246,7 @@ class TestCGEventTaps:
         """Tap at center of screen changes the screenshot."""
         from specterqa.ios.drivers.simulator.interaction import InteractionLayer
 
-        layer = InteractionLayer(device_id="booted")
+        layer = InteractionLayer(device_id=UDID)
 
         def _gesture(before):
             cx = before["width"] // 2
@@ -275,7 +263,7 @@ class TestCGEventTaps:
         """Tap at 92% height (tab bar area) changes the screenshot."""
         from specterqa.ios.drivers.simulator.interaction import InteractionLayer
 
-        layer = InteractionLayer(device_id="booted")
+        layer = InteractionLayer(device_id=UDID)
 
         def _gesture(before):
             cx = before["width"] // 2
@@ -291,7 +279,7 @@ class TestCGEventTaps:
         """Tap at 8% height (status bar / search area) registers."""
         from specterqa.ios.drivers.simulator.interaction import InteractionLayer
 
-        layer = InteractionLayer(device_id="booted")
+        layer = InteractionLayer(device_id=UDID)
 
         def _gesture(before):
             cx = before["width"] // 2
@@ -307,7 +295,7 @@ class TestCGEventTaps:
         """Scroll gesture changes the screenshot."""
         from specterqa.ios.drivers.simulator.interaction import InteractionLayer
 
-        layer = InteractionLayer(device_id="booted")
+        layer = InteractionLayer(device_id=UDID)
 
         def _gesture(before):
             cx = before["width"] // 2
@@ -332,8 +320,8 @@ class TestCGEventTaps:
         from specterqa.ios.drivers.simulator.capture import ScreenCapture
         from specterqa.ios.drivers.simulator.interaction import InteractionLayer
 
-        cap = ScreenCapture(device_id="booted", resize_width=1024)
-        layer = InteractionLayer(device_id="booted")
+        cap = ScreenCapture(device_id=UDID, resize_width=1024)
+        layer = InteractionLayer(device_id=UDID)
 
         initial = cap.capture()
         w, h = initial["width"], initial["height"]
@@ -374,12 +362,12 @@ class TestSimulatorDriverIntegration:
         """driver.click() at center changes screenshot."""
         # Launch Settings fresh
         subprocess.run(
-            ["xcrun", "simctl", "terminate", "booted", "com.apple.Preferences"],
+            ["xcrun", "simctl", "terminate", UDID, "com.apple.Preferences"],
             capture_output=True,
         )
         time.sleep(0.3)
         subprocess.run(
-            ["xcrun", "simctl", "launch", "booted", "com.apple.Preferences"],
+            ["xcrun", "simctl", "launch", UDID, "com.apple.Preferences"],
             capture_output=True,
         )
         time.sleep(2.0)
@@ -406,7 +394,7 @@ class TestSimulatorDriverIntegration:
         """driver.scroll('down') changes screenshot."""
         # Make sure Settings is open and scrollable
         subprocess.run(
-            ["xcrun", "simctl", "launch", "booted", "com.apple.Preferences"],
+            ["xcrun", "simctl", "launch", UDID, "com.apple.Preferences"],
             capture_output=True,
         )
         time.sleep(1.5)
@@ -431,7 +419,7 @@ class TestSimulatorDriverIntegration:
         """driver.execute(Decision(action='click', target='512,1108')) registers."""
         # Ensure Settings is visible
         subprocess.run(
-            ["xcrun", "simctl", "launch", "booted", "com.apple.Preferences"],
+            ["xcrun", "simctl", "launch", UDID, "com.apple.Preferences"],
             capture_output=True,
         )
         time.sleep(1.5)
@@ -554,7 +542,7 @@ class TestBackendAvailability:
 
         from specterqa.ios.backends.selector import BackendSelector
 
-        selector = BackendSelector(udid="booted")
+        selector = BackendSelector(udid=UDID)
         backend = selector.get_backend()
         backend_name = type(backend).__name__
 
@@ -584,7 +572,7 @@ class TestCoordinateAccuracy:
 
         from specterqa.ios.drivers.simulator.interaction import InteractionLayer
 
-        layer = InteractionLayer(device_id="booted")
+        layer = InteractionLayer(device_id=UDID)
 
         win = layer._get_simulator_window()
         assert win, "_get_simulator_window() returned empty/None — Simulator.app not found"
@@ -598,7 +586,7 @@ class TestCoordinateAccuracy:
 
         from specterqa.ios.drivers.simulator.interaction import InteractionLayer
 
-        layer = InteractionLayer(device_id="booted")
+        layer = InteractionLayer(device_id=UDID)
 
         win = layer._get_simulator_window()
         assert win, "Window not found — cannot check title bar"
@@ -624,11 +612,11 @@ class TestCoordinateAccuracy:
         from specterqa.ios.drivers.simulator.interaction import InteractionLayer
         from specterqa.ios.drivers.simulator.capture import ScreenCapture
 
-        cap = ScreenCapture(device_id="booted", resize_width=1024)
+        cap = ScreenCapture(device_id=UDID, resize_width=1024)
         result = cap.capture()
         img_w, img_h = result["width"], result["height"]
 
-        layer = InteractionLayer(device_id="booted")
+        layer = InteractionLayer(device_id=UDID)
         win = layer._get_simulator_window()
         assert win, "Cannot get simulator window"
 
@@ -674,11 +662,11 @@ class TestCoordinateAccuracy:
         from specterqa.ios.drivers.simulator.interaction import InteractionLayer
         from specterqa.ios.drivers.simulator.capture import ScreenCapture
 
-        cap = ScreenCapture(device_id="booted", resize_width=1024)
+        cap = ScreenCapture(device_id=UDID, resize_width=1024)
         result = cap.capture()
         img_w, img_h = result["width"], result["height"]
 
-        layer = InteractionLayer(device_id="booted")
+        layer = InteractionLayer(device_id=UDID)
         win = layer._get_simulator_window()
         assert win, "Cannot get simulator window"
 

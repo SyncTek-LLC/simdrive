@@ -15,6 +15,15 @@
 
 ## [Unreleased]
 
+### Fixed
+- A running MCP server now picks up new simdrive code without `/mcp`. When the
+  code on disk changes (a new commit in an editable install, or a newer
+  installed version), the server finishes its reply, waits until no call is in
+  flight, no recording is open and no session was used in the last 10 minutes,
+  and exits. Your MCP client starts it again on the next call. Open sessions
+  end with the old server; call `session_start` again. Set
+  `SIMDRIVE_NO_AUTO_RESTART=1` to keep the old warning-only behaviour.
+
 ## [1.0.0b15] — 2026-11-30
 
 Upgrade note: pool simulators must have unique names, and only one simdrive

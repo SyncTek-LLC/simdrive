@@ -21,28 +21,14 @@ import time
 import pytest
 
 
-def _booted_udid() -> str | None:
-    try:
-        result = subprocess.run(
-            ["xcrun", "simctl", "list", "devices", "booted", "-j"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if result.returncode != 0:
-            return None
-        import json
-        data = json.loads(result.stdout)
-        for devices in data.get("devices", {}).values():
-            for d in devices:
-                if d.get("state") == "Booted":
-                    return d.get("udid")
-    except Exception:
-        return None
-    return None
+from tests.integration._target import SKIP_REASON, target_udid
+
+UDID = target_udid()
 
 
 pytestmark = [
     pytest.mark.live,
-    pytest.mark.skipif(_booted_udid() is None, reason="no booted iOS simulator"),
+    pytest.mark.skipif(UDID is None, reason=SKIP_REASON),
 ]
 
 
@@ -53,7 +39,7 @@ def test_verify_sim_alive_returns_true_after_springboard_kill():
     """
     from specterqa.ios.mcp.server import _verify_sim_alive  # noqa: PLC0415
 
-    udid = _booted_udid()
+    udid = UDID
     assert udid is not None, "skip-guard misfired"
 
     # Kill SpringBoard inside the booted sim. Use a non-zero exit-tolerance:

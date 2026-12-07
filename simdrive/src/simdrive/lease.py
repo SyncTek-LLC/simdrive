@@ -231,3 +231,62 @@ def check_harness_lock(udid: str) -> dict:
         )
     return {"status": "unverified",
             "reason": "no session id on this process or on the lock", "lock": rec}
+
+
+# ── live test targets ───────────────────────────────────────────────────────
+
+INTEGRATION_UDID_ENV = "SIMDRIVE_INTEGRATION_UDID"
+
+
+def _toplevel(cwd: Optional[str]) -> Optional[str]:
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd or os.getcwd(),
+                             capture_output=True, text=True, timeout=5)
+        return os.path.realpath(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def integration_target(env: Optional[dict] = None, cwd: Optional[str] = None) -> Optional[str]:
+    """The simulator a live test run may drive, or None when none was named.
+
+    Live tests drive a real simulator, so they never pick one themselves: a
+    "booted" target lands on whatever another agent has open. The UDID comes
+    from ``SIMDRIVE_INTEGRATION_UDID``; "booted" is refused, and so is a UDID
+    whose live harness pool lock names another worktree (unless this process
+    descends from the claiming pid). Raises ``integration_target_refused``.
+    """
+    env = os.environ if env is None else env
+    udid = (env.get(INTEGRATION_UDID_ENV) or "").strip()
+    if not udid:
+        return None
+
+    def refuse(why: str, **details) -> None:
+        raise errors.SimdriveError(code="integration_target_refused",
+                                   message=f"{INTEGRATION_UDID_ENV}={udid}: {why}",
+                                   details={"udid": udid, **details})
+
+    if udid.lower() == "booted":
+        refuse("name one simulator by UDID; 'booted' can be a simulator another agent holds.")
+    p = harness_lock_dir() / f"{udid}.json"
+    try:
+        rec = json.loads(p.read_text())
+    except FileNotFoundError:
+        return udid
+    except Exception as exc:  # noqa: BLE001
+        refuse(f"the harness lock {p} is unreadable ({exc}); not driving it.")
+    if not _harness_lock_live(rec):
+        return udid
+    mine = _toplevel(cwd)
+    theirs = rec.get("worktree")
+    if mine and theirs and os.path.realpath(theirs) == mine:
+        return udid
+    try:
+        if int(rec.get("pid") or 0) in _ancestors(os.getpid()):
+            return udid
+    except (TypeError, ValueError):
+        pass
+    refuse(f"claimed in the harness pool by another worktree ({theirs}, branch "
+           f"{rec.get('branch')}). Claim a free simulator from this worktree "
+           "(`harness sim claim`) and use its UDID.", harness_lock=rec)
+    return None  # unreachable

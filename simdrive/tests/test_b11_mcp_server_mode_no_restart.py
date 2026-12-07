@@ -11,8 +11,9 @@ was trying to cure.
 The fix gates auto-restart on ``_MCP_SERVER_MODE`` (set True only inside
 ``_serve_async``, the one code path that owns the stdio transport):
 
-  - In MCP-server mode → NEVER restart; surface a clear, actionable warning
-    (no ``_simdrive_action``, no scheduled re-exec).
+  - In MCP-server mode → NEVER re-exec in place. Drift there is handled by
+    exiting once idle so the client starts a fresh process
+    (test_drift_exit_when_idle.py).
   - Outside MCP-server mode (CLI smokes, embedders, pytest) → the safe
     self-restart behaviour is preserved.
 
@@ -66,14 +67,10 @@ def mcp_server_mode(monkeypatch):
 def test_mcp_server_mode_does_not_schedule_restart(force_upgrade_drift, mcp_server_mode):
     """Drift in MCP-server mode => warning only, NO action, NO scheduler call."""
     result = server.call_tool("version", {})
-    assert "_simdrive_action" not in result
+    # Never the in-place re-exec. MCP mode handles drift by exiting once idle
+    # (test_drift_exit_when_idle.py), never by os.execv.
+    assert result.get("_simdrive_action") != "restarting"
     assert force_upgrade_drift.calls == 0
-    warning = result.get("_simdrive_warning")
-    assert warning is not None
-    # The warning must be actionable: name the transport hazard + the fix.
-    assert "-32602" in warning
-    assert "/mcp" in warning.lower()
-    assert "9.9.9" in warning
 
 
 def test_mcp_server_mode_async_does_not_schedule_restart(force_upgrade_drift, mcp_server_mode):
@@ -83,9 +80,8 @@ def test_mcp_server_mode_async_does_not_schedule_restart(force_upgrade_drift, mc
         return await server.call_tool_async("version", {})
 
     result = asyncio.run(_go())
-    assert "_simdrive_action" not in result
+    assert result.get("_simdrive_action") != "restarting"
     assert force_upgrade_drift.calls == 0
-    assert "-32602" in result.get("_simdrive_warning", "")
 
 
 def test_check_version_drift_mcp_mode_message_is_actionable(monkeypatch, mcp_server_mode):
