@@ -722,6 +722,9 @@ def _maybe_handle_drift(result: dict) -> None:
     """
     if not isinstance(result, dict):
         return
+    if _in_mcp_server_mode():
+        _maybe_schedule_drift_exit(result)
+        return
     warning = _check_version_drift()
     if not warning:
         return
@@ -763,6 +766,186 @@ def _maybe_handle_drift(result: dict) -> None:
                 _log.error("simdrive: failed to schedule self-restart: %s", exc)
             except Exception:
                 pass
+
+
+# MCP-server mode: exit once idle when the code on disk changed.
+#
+# os.execv in place is unsafe in MCP mode (b11 FIX 1 above). Exiting is safe:
+# Claude Code starts a stdio server again, with a full initialize handshake,
+# on the first call after the old process has gone. So on drift the server
+# returns the current reply, waits until no call is in flight, no recording is
+# open and no session was used recently (session state lives only in this
+# process), and then exits with status 0. Opt out with SIMDRIVE_NO_AUTO_RESTART.
+#
+# Drift signal: for an editable install, the git sha checked out in the source
+# tree against the sha loaded at import (committed code only, so a half-saved
+# edit never triggers it). The version in dist-info is not used there: an
+# editable install keeps the dist-info of its last `pip install`, so a version
+# skew would make every respawned server exit again. For a wheel install, a
+# strict version upgrade.
+
+_DRIFT_EXIT_GRACE_SEC: float = 1.0          # after the last reply, let it flush
+_DRIFT_EXIT_POLL_SEC: float = 0.5
+_DRIFT_EXIT_SESSION_IDLE_SEC: float = float(os.environ.get("SIMDRIVE_DRIFT_EXIT_SESSION_IDLE_SEC", "600") or "600")
+_DRIFT_EXIT_WINDOW_SEC: float = 900.0       # loop guard: at most _DRIFT_EXIT_MAX exits per window
+_DRIFT_EXIT_MAX: int = 3
+_DISK_GIT_SHA_TTL_SEC: float = 2.0
+
+_CALL_LOCK = threading.Lock()
+_INFLIGHT: int = 0
+_LAST_CALL_END: float = 0.0
+_SESSION_LAST_CALL: dict[str, float] = {}
+_DRIFT_EXIT_PENDING: bool = False
+_DISK_GIT_SHA_CACHE: dict = {"sha": None, "checked_at": 0.0}
+_EXIT_PROCESS = os._exit
+
+
+def _disk_git_sha() -> str | None:
+    """HEAD of the editable source tree, cached for a few seconds; None when
+    this is not an editable git install."""
+    state = _LOADED_GIT_STATE or {}
+    source_dir = state.get("source_dir")
+    if not source_dir:
+        return None
+    now = time.monotonic()
+    if _DISK_GIT_SHA_CACHE["sha"] and now - _DISK_GIT_SHA_CACHE["checked_at"] < _DISK_GIT_SHA_TTL_SEC:
+        return _DISK_GIT_SHA_CACHE["sha"]
+    ok, out = _run_git_best_effort(["rev-parse", "HEAD"], cwd=source_dir)
+    sha = out if ok and out else None
+    _DISK_GIT_SHA_CACHE.update(sha=sha, checked_at=now)
+    return sha
+
+
+def _code_drift_reason() -> str | None:
+    """Why the code on disk differs from the loaded code, or None."""
+    if _LOADED_GIT_SHA:
+        disk_sha = _disk_git_sha()
+        if disk_sha and disk_sha != _LOADED_GIT_SHA:
+            return f"loaded git sha {_LOADED_GIT_SHA[:12]}, disk {disk_sha[:12]}"
+        return None
+    disk = _disk_version()
+    if _is_upgrade(disk, _LOADED_VERSION):
+        return f"loaded version {_LOADED_VERSION}, disk {disk}"
+    return None
+
+
+def _drift_exits_file() -> Path:
+    base = os.environ.get("SIMDRIVE_HOME") or str(Path.home() / ".simdrive")
+    return Path(base) / "drift-exits.json"
+
+
+def _recent_drift_exits(now: float) -> list[float]:
+    try:
+        stamps = json.loads(_drift_exits_file().read_text())
+        return [float(t) for t in stamps if now - float(t) < _DRIFT_EXIT_WINDOW_SEC]
+    except Exception:
+        return []
+
+
+def _record_drift_exit(now: float) -> None:
+    try:
+        f = _drift_exits_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(_recent_drift_exits(now) + [now]))
+    except Exception:
+        pass
+
+
+def _note_call_start(arguments: dict | None, now: float | None = None) -> None:
+    global _INFLIGHT
+    now = time.monotonic() if now is None else now
+    with _CALL_LOCK:
+        _INFLIGHT += 1
+        sid = (arguments or {}).get("session_id")
+        if isinstance(sid, str) and sid:
+            _SESSION_LAST_CALL[sid] = now
+
+
+def _note_call_end(now: float | None = None) -> None:
+    global _INFLIGHT, _LAST_CALL_END
+    with _CALL_LOCK:
+        _INFLIGHT = max(0, _INFLIGHT - 1)
+        _LAST_CALL_END = time.monotonic() if now is None else now
+
+
+def _drift_exit_blockers(now: float | None = None) -> list[str]:
+    """What keeps a drifted server from exiting right now (empty = may exit)."""
+    now = time.monotonic() if now is None else now
+    blockers: list[str] = []
+    with _CALL_LOCK:
+        if _INFLIGHT > 0:
+            blockers.append(f"{_INFLIGHT} call in flight")
+        last_end = _LAST_CALL_END
+        last_use = dict(_SESSION_LAST_CALL)
+    if now - last_end < _DRIFT_EXIT_GRACE_SEC:
+        blockers.append("last reply still flushing")
+    for sid, s in list(session._SESSIONS.items()):
+        rec = getattr(s, "recorder", None)
+        if rec is not None:
+            blockers.append(f"recording {getattr(rec, 'name', '?')!s} open in session {sid}")
+        elif sid in last_use and now - last_use[sid] < _DRIFT_EXIT_SESSION_IDLE_SEC:
+            blockers.append(f"session {sid} used {int(now - last_use[sid])}s ago")
+    return blockers
+
+
+def _drift_exit_tick(now: float | None = None) -> bool:
+    """Exit (status 0) if an exit is pending and nothing blocks it."""
+    if not _DRIFT_EXIT_PENDING or _drift_exit_blockers(now):
+        return False
+    try:
+        _log.warning("simdrive: code changed on disk; exiting while idle so the client starts the new code")
+    except Exception:
+        pass
+    _record_drift_exit(time.time())
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    _EXIT_PROCESS(0)
+    return True
+
+
+def _drift_exit_watch() -> None:
+    while True:
+        time.sleep(_DRIFT_EXIT_POLL_SEC)
+        try:
+            if _drift_exit_tick():
+                return
+        except Exception:
+            pass
+
+
+def _start_drift_exit_watcher() -> None:
+    threading.Thread(target=_drift_exit_watch, name="simdrive-drift-exit", daemon=True).start()
+
+
+def _maybe_schedule_drift_exit(result: dict) -> None:
+    """MCP mode: annotate the reply and arm the exit-when-idle watcher."""
+    global _DRIFT_EXIT_PENDING
+    reason = _code_drift_reason()
+    if not reason:
+        return
+    reconnect = f"simdrive code changed on disk ({reason}). Reconnect your MCP client (/mcp) to load it."
+    if _auto_restart_disabled():
+        result.setdefault("_simdrive_warning", reconnect + " (SIMDRIVE_NO_AUTO_RESTART is set.)")
+        return
+    if len(_recent_drift_exits(time.time())) >= _DRIFT_EXIT_MAX:
+        result.setdefault("_simdrive_warning", reconnect + (
+            f" Not exiting: {_DRIFT_EXIT_MAX} drift exits in the last "
+            f"{int(_DRIFT_EXIT_WINDOW_SEC // 60)} minutes (loop guard)."))
+        return
+    result["_simdrive_warning"] = (
+        f"simdrive code changed on disk ({reason}). This server exits once idle "
+        "(no call in flight, no recording open, no session used in the last "
+        f"{int(_DRIFT_EXIT_SESSION_IDLE_SEC)}s); the next call starts it again on the new code. "
+        "Open sessions end with it: call session_start again after the restart."
+    )
+    result["_simdrive_action"] = "exiting_when_idle"
+    with _RESTART_LATCH:
+        if _DRIFT_EXIT_PENDING:
+            return
+        _DRIFT_EXIT_PENDING = True
+    _start_drift_exit_watcher()
 
 
 # --------------------------- Tool implementations --------------------------- #
@@ -4461,6 +4644,13 @@ async def _serve_async() -> None:
 
     @server.call_tool()
     async def _call_tool(name: str, arguments: dict | None) -> list[mtypes.TextContent | mtypes.ImageContent]:
+        _note_call_start(arguments)
+        try:
+            return await _call_tool_inner(name, arguments)
+        finally:
+            _note_call_end()
+
+    async def _call_tool_inner(name: str, arguments: dict | None) -> list[mtypes.TextContent | mtypes.ImageContent]:
         try:
             result = await call_tool_async(name, arguments or {})
         except errors.SimdriveError as exc:
