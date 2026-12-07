@@ -37,6 +37,8 @@ def drift_env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_INFLIGHT", 0, raising=False)
     monkeypatch.setattr(server, "_LAST_CALL_END", 0.0, raising=False)
     monkeypatch.setattr(server, "_SESSION_LAST_CALL", {}, raising=False)
+    # Other tests can leave sessions in the shared table; each test here sets its own.
+    monkeypatch.setattr(session, "_SESSIONS", {})
     exits: list[int] = []
     monkeypatch.setattr(server, "_EXIT_PROCESS", lambda code: exits.append(code))
     started: list[bool] = []
