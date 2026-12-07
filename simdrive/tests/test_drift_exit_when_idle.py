@@ -118,20 +118,43 @@ def test_opt_out_env_keeps_warning_only(drift_env, monkeypatch):
     assert drift_env.started == []
 
 
-def test_loop_guard_refuses_a_fourth_exit_in_the_window(drift_env, monkeypatch):
+def test_loop_guard_refuses_a_young_process_repeating_the_same_change(drift_env, monkeypatch):
     _git_drift(monkeypatch)
     now = server.time.time()
-    (drift_env.home / "drift-exits.json").write_text(json.dumps([now - 30, now - 20, now - 10]))
+    pair = server._drift_pair()
+    rows = [{"ts": now - 30 + i, "pair": pair, "pid": 1} for i in range(3)]
+    (drift_env.home / "drift-exits.json").write_text(json.dumps(rows))
+    monkeypatch.setattr(server, "_LOADED_AT", now - 5, raising=False)  # just respawned
     result = server.call_tool("version", {})
     assert "_simdrive_action" not in result
     assert "/mcp" in result["_simdrive_warning"]
     assert drift_env.started == []
 
 
+def test_many_long_running_servers_all_exit_for_one_commit(drift_env, monkeypatch):
+    _git_drift(monkeypatch)
+    now = server.time.time()
+    rows = [{"ts": now - 10, "pair": server._drift_pair(), "pid": i} for i in range(5)]
+    (drift_env.home / "drift-exits.json").write_text(json.dumps(rows))
+    monkeypatch.setattr(server, "_LOADED_AT", now - 3600, raising=False)
+    result = server.call_tool("version", {})
+    assert result["_simdrive_action"] == "exiting_when_idle"
+
+
+def test_other_change_does_not_count_toward_the_guard(drift_env, monkeypatch):
+    _git_drift(monkeypatch)
+    now = server.time.time()
+    rows = [{"ts": now - 10, "pair": "x->y", "pid": i} for i in range(5)]
+    (drift_env.home / "drift-exits.json").write_text(json.dumps(rows))
+    monkeypatch.setattr(server, "_LOADED_AT", now - 5, raising=False)
+    assert server.call_tool("version", {})["_simdrive_action"] == "exiting_when_idle"
+
+
 # ------------------------------ idle check ------------------------------ #
 
 
 def _pending(monkeypatch, last_end=100.0):
+    _git_drift(monkeypatch)
     monkeypatch.setattr(server, "_DRIFT_EXIT_PENDING", True, raising=False)
     monkeypatch.setattr(server, "_LAST_CALL_END", last_end, raising=False)
 
@@ -158,6 +181,7 @@ def test_open_recording_waits_then_exits_when_it_closes(drift_env, monkeypatch):
     _pending(monkeypatch)
     fake = types.SimpleNamespace(recorder=types.SimpleNamespace(name="flow-a"))
     monkeypatch.setitem(session._SESSIONS, "sid-rec", fake)
+    server._SESSION_LAST_CALL["sid-rec"] = 0.0  # long idle; only the recording holds it
     assert server._drift_exit_tick(now=10_000.0) is False
     assert any("recording" in b for b in server._drift_exit_blockers(now=10_000.0))
     assert drift_env.exits == []
@@ -172,6 +196,31 @@ def test_recently_used_session_waits_until_idle(drift_env, monkeypatch):
     server._SESSION_LAST_CALL["sid-1"] = 10_000.0
     assert server._drift_exit_tick(now=10_000.0 + 60) is False
     assert server._drift_exit_tick(now=10_000.0 + server._DRIFT_EXIT_SESSION_IDLE_SEC + 1) is True
+
+
+def test_session_created_by_session_start_blocks_until_idle(drift_env, monkeypatch):
+    """session_start carries no session_id; the session it creates must still
+    hold the exit until it has been idle."""
+    _pending(monkeypatch)
+    server._note_call_start({}, now=10_000.0)
+    monkeypatch.setitem(session._SESSIONS, "sid-new", types.SimpleNamespace(recorder=None))
+    server._note_call_end(now=10_000.0)
+    assert server._drift_exit_tick(now=10_002.0) is False
+    assert server._drift_exit_tick(now=10_000.0 + server._DRIFT_EXIT_SESSION_IDLE_SEC + 1) is True
+
+
+def test_session_with_no_recorded_call_blocks(drift_env, monkeypatch):
+    _pending(monkeypatch)
+    monkeypatch.setitem(session._SESSIONS, "sid-x", types.SimpleNamespace(recorder=None))
+    assert any("sid-x" in b for b in server._drift_exit_blockers(now=10_000.0))
+
+
+def test_checkout_back_to_loaded_code_cancels_the_exit(drift_env, monkeypatch):
+    _pending(monkeypatch)
+    _no_drift(monkeypatch)
+    assert server._drift_exit_tick(now=10_000.0) is False
+    assert server._DRIFT_EXIT_PENDING is False
+    assert drift_env.exits == []
 
 
 def test_call_bookkeeping_tracks_inflight_and_session_use(drift_env, monkeypatch):
@@ -209,3 +258,21 @@ def test_watcher_thread_ends_a_real_process_with_status_zero(tmp_path):
     assert p.returncode == 0, p.stderr[-800:]
     assert "exiting_when_idle" in p.stdout
     assert "still alive" not in p.stdout
+
+
+def test_suite_wide_guard_keeps_a_real_watcher_out_of_pytest(monkeypatch, tmp_path):
+    """Wheel-install drift in MCP mode, without this file's fixture, must not
+    start a watcher that could os._exit(0) the test run (conftest guard)."""
+    import threading
+    monkeypatch.setenv("SIMDRIVE_HOME", str(tmp_path))
+    monkeypatch.delenv("SIMDRIVE_NO_AUTO_RESTART", raising=False)
+    monkeypatch.setattr(server, "_MCP_SERVER_MODE", True, raising=False)
+    monkeypatch.setattr(server, "_LOADED_GIT_SHA", None, raising=False)
+    monkeypatch.setattr(server, "_disk_git_sha", lambda: None)
+    monkeypatch.setattr(server, "_LOADED_VERSION", "1.0.0", raising=False)
+    monkeypatch.setattr(server, "_disk_version", lambda: "9.9.9")
+    result = server.call_tool("version", {})
+    assert result["_simdrive_action"] == "exiting_when_idle"
+    assert not any(t.name == "simdrive-drift-exit" for t in threading.enumerate())
+    with pytest.raises(AssertionError):
+        server._EXIT_PROCESS(0)

@@ -157,6 +157,14 @@ def _neutralize_self_restart(monkeypatch):
     monkeypatch.setattr(_server, "_schedule_self_restart", lambda: None)
     monkeypatch.setattr(_server, "_do_self_restart", lambda: None)
     monkeypatch.setattr(_server, "_RESTART_SCHEDULED", False, raising=False)
+    # The MCP-mode drift exit (exit when idle) would end the pytest process
+    # with status 0 and hide every later failure: never start its watcher or
+    # exit in-process. test_drift_exit_when_idle.py drives them with fakes.
+    def _no_exit(code):
+        raise AssertionError(f"os._exit({code}) called inside the test process")
+    monkeypatch.setattr(_server, "_EXIT_PROCESS", _no_exit)
+    monkeypatch.setattr(_server, "_start_drift_exit_watcher", lambda: None)
+    monkeypatch.setattr(_server, "_DRIFT_EXIT_PENDING", False, raising=False)
     yield
     # Reset the latch so the next test starts fresh even if the test that
     # just ran flipped it via a deeper monkeypatch.

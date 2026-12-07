@@ -787,8 +787,9 @@ def _maybe_handle_drift(result: dict) -> None:
 _DRIFT_EXIT_GRACE_SEC: float = 1.0          # after the last reply, let it flush
 _DRIFT_EXIT_POLL_SEC: float = 0.5
 _DRIFT_EXIT_SESSION_IDLE_SEC: float = float(os.environ.get("SIMDRIVE_DRIFT_EXIT_SESSION_IDLE_SEC", "600") or "600")
-_DRIFT_EXIT_WINDOW_SEC: float = 900.0       # loop guard: at most _DRIFT_EXIT_MAX exits per window
-_DRIFT_EXIT_MAX: int = 3
+_DRIFT_EXIT_WINDOW_SEC: float = 900.0       # loop guard window
+_DRIFT_EXIT_MAX: int = 3                    # exits for one loaded->disk pair by young processes
+_DRIFT_EXIT_YOUNG_SEC: float = 120.0
 _DISK_GIT_SHA_TTL_SEC: float = 2.0
 
 _CALL_LOCK = threading.Lock()
@@ -834,19 +835,54 @@ def _drift_exits_file() -> Path:
     return Path(base) / "drift-exits.json"
 
 
-def _recent_drift_exits(now: float) -> list[float]:
+def _drift_pair() -> str:
+    return f"{_LOADED_GIT_SHA or _LOADED_VERSION}->{_disk_git_sha() or _disk_version()}"
+
+
+def _locked_exits(update=None) -> list[dict]:
+    """Read (and with ``update``, rewrite) the exit records under a file lock."""
+    import fcntl
+    f = _drift_exits_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f, "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            fh.seek(0)
+            try:
+                rows = [r for r in json.loads(fh.read() or "[]") if isinstance(r, dict)]
+            except Exception:
+                rows = []
+            now = time.time()
+            rows = [r for r in rows if now - float(r.get("ts", 0)) < _DRIFT_EXIT_WINDOW_SEC]
+            if update is not None:
+                rows.append(update)
+                fh.seek(0)
+                fh.truncate()
+                fh.write(json.dumps(rows))
+            return rows
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _drift_exit_loop_guard_tripped() -> bool:
+    """A loop is a FRESH process exiting again for the same loaded->disk pair.
+
+    Long-running servers exiting for one commit are not a loop, however many
+    there are, so only a process younger than the window's young limit counts
+    the records of its own pair.
+    """
+    if time.time() - _LOADED_AT > _DRIFT_EXIT_YOUNG_SEC:
+        return False
     try:
-        stamps = json.loads(_drift_exits_file().read_text())
-        return [float(t) for t in stamps if now - float(t) < _DRIFT_EXIT_WINDOW_SEC]
+        pair = _drift_pair()
+        return sum(r.get("pair") == pair for r in _locked_exits()) >= _DRIFT_EXIT_MAX
     except Exception:
-        return []
+        return False
 
 
 def _record_drift_exit(now: float) -> None:
     try:
-        f = _drift_exits_file()
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(_recent_drift_exits(now) + [now]))
+        _locked_exits({"ts": now, "pair": _drift_pair(), "pid": os.getpid()})
     except Exception:
         pass
 
@@ -863,9 +899,13 @@ def _note_call_start(arguments: dict | None, now: float | None = None) -> None:
 
 def _note_call_end(now: float | None = None) -> None:
     global _INFLIGHT, _LAST_CALL_END
+    now = time.monotonic() if now is None else now
     with _CALL_LOCK:
         _INFLIGHT = max(0, _INFLIGHT - 1)
-        _LAST_CALL_END = time.monotonic() if now is None else now
+        _LAST_CALL_END = now
+        # session_start carries no session_id: stamp the sessions it created.
+        for sid in list(session._SESSIONS):
+            _SESSION_LAST_CALL.setdefault(sid, now)
 
 
 def _drift_exit_blockers(now: float | None = None) -> list[str]:
@@ -883,14 +923,20 @@ def _drift_exit_blockers(now: float | None = None) -> list[str]:
         rec = getattr(s, "recorder", None)
         if rec is not None:
             blockers.append(f"recording {getattr(rec, 'name', '?')!s} open in session {sid}")
-        elif sid in last_use and now - last_use[sid] < _DRIFT_EXIT_SESSION_IDLE_SEC:
+        elif sid not in last_use:
+            blockers.append(f"session {sid} has no recorded call yet")
+        elif now - last_use[sid] < _DRIFT_EXIT_SESSION_IDLE_SEC:
             blockers.append(f"session {sid} used {int(now - last_use[sid])}s ago")
     return blockers
 
 
 def _drift_exit_tick(now: float | None = None) -> bool:
     """Exit (status 0) if an exit is pending and nothing blocks it."""
+    global _DRIFT_EXIT_PENDING
     if not _DRIFT_EXIT_PENDING or _drift_exit_blockers(now):
+        return False
+    if not _code_drift_reason():  # the checkout went back to the loaded code
+        _DRIFT_EXIT_PENDING = False
         return False
     try:
         _log.warning("simdrive: code changed on disk; exiting while idle so the client starts the new code")
@@ -906,7 +952,7 @@ def _drift_exit_tick(now: float | None = None) -> bool:
 
 
 def _drift_exit_watch() -> None:
-    while True:
+    while _DRIFT_EXIT_PENDING:
         time.sleep(_DRIFT_EXIT_POLL_SEC)
         try:
             if _drift_exit_tick():
@@ -929,10 +975,10 @@ def _maybe_schedule_drift_exit(result: dict) -> None:
     if _auto_restart_disabled():
         result.setdefault("_simdrive_warning", reconnect + " (SIMDRIVE_NO_AUTO_RESTART is set.)")
         return
-    if len(_recent_drift_exits(time.time())) >= _DRIFT_EXIT_MAX:
+    if _drift_exit_loop_guard_tripped():
         result.setdefault("_simdrive_warning", reconnect + (
-            f" Not exiting: {_DRIFT_EXIT_MAX} drift exits in the last "
-            f"{int(_DRIFT_EXIT_WINDOW_SEC // 60)} minutes (loop guard)."))
+            f" Not exiting: fresh servers already exited {_DRIFT_EXIT_MAX} times for this "
+            "change (loop guard)."))
         return
     result["_simdrive_warning"] = (
         f"simdrive code changed on disk ({reason}). This server exits once idle "
